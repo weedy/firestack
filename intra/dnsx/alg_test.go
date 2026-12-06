@@ -426,3 +426,54 @@ func TestCsv2NetipIgnoresInvalid(t *testing.T) {
 		t.Fatalf("expected 2 valid ips, got %v", out)
 	}
 }
+
+func TestIsAlgIP(t *testing.T) {
+	minted6 := gen6Locked("example.com"+key6+"0", 0)
+	minted4 := gen4Locked("example.com"+key4+"0", 0)
+	v4MappedAlg := netip.AddrFrom16(minted4.As16())
+
+	cases := []struct {
+		name      string
+		ip        netip.Addr
+		includeV4 bool
+		want      bool
+	}{
+		{"invalid_addr", netip.Addr{}, true, false},
+		{"minted_alg_v6_active", minted6, true, true},
+		{"minted_alg_v6_paused", minted6, false, true},
+		{"prefix6_base_paused", mustAddr("64:ff9b:1:da19:100::1"), false, true},
+		{"prefix6_neighbor_outside", mustAddr("64:ff9b:1:da19:101::1"), true, false},
+		{"minted_alg_v4_active", minted4, true, true},
+		{"minted_alg_v4_paused", minted4, false, false},
+		{"cgnat_edge_low_active", mustAddr("100.64.0.1"), true, true},
+		{"cgnat_edge_high_active", mustAddr("100.127.255.254"), true, true},
+		{"cgnat_outside_active", mustAddr("100.128.0.1"), true, false},
+		{"v4mapped_alg_v4_active", v4MappedAlg, true, true},
+		{"v4mapped_alg_v4_paused", v4MappedAlg, false, false},
+		{"public_v4", mustAddr("1.1.1.1"), true, false},
+		{"public_v6", mustAddr("2606:4700:4700::1111"), true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAlgIP(tc.ip, tc.includeV4); got != tc.want {
+				t.Errorf("IsAlgIP(%s, %t) = %t, want %t", tc.ip, tc.includeV4, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGatewayTranslating(t *testing.T) {
+	g := newTestGateway()
+	if g.Translating() {
+		t.Fatalf("newTestGateway should start with Translating() == false")
+	}
+	g.translate(true, false)
+	if !g.Translating() {
+		t.Fatalf("Translating() should be true after translate(true, false)")
+	}
+	g.translate(false, false)
+	if g.Translating() {
+		t.Fatalf("Translating() should be false after translate(false, false)")
+	}
+}
