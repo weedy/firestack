@@ -305,7 +305,7 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	}
 
 	is6 := target.Addr().Is6() || src.Addr().Is6()
-	happyeyeballs := settings.HappyEyeballs.Load()
+	happyeyeballs := settings.HappyEyeballs()
 	delayForHappyEyeballs := happyeyeballs && is6
 
 	if isAnyBasePid(pids) && h.isDNS(target) { // see udp.go:Connect
