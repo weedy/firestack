@@ -75,10 +75,14 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	// flow is alg/nat-aware, do not change target or any addrs
 	res, undidAlg, realips, doms := h.onFlow(source, target)
 
-	h.maybeReplaceDest(res, &target)
+	if h.maybeReplaceDest(res, &target) {
+		realips = target.Addr().String()
+		undidAlg = false
+	}
+	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
 
 	preferred, _, _ := filterFamilyForDialing(h.resolver, realips)
-	dst := h.oneRealIPPort(preferred, target, !undidAlg)
+	dst := h.oneRealIPPort(preferred, target, !undidAlg && !targetIsLocalNat64)
 	// on Android, uid is always "unknown" for icmp
 	cid, uid, _, pids := h.judge(res)
 	smm := icmpSummary(cid, uid)
@@ -165,7 +169,7 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 
 	tx = len(msg)
 	// todo: construct ICMP header? github.com/prometheus-community/pro-bing/blob/0bacb2d5e7/ping.go#L717
-	reply, from, err := core.Echo(uc, msg, net.UDPAddrFromAddrPort(dst), target.Addr().Is4())
+	reply, from, err := core.Echo(uc, msg, net.UDPAddrFromAddrPort(dst), dst.Addr().Unmap().Is4())
 	rx = len(reply)
 	rtt = time.Since(rttstart)
 	// todo: ignore non-ICMP replies in b: github.com/prometheus-community/pro-bing/blob/0bacb2d5e7/ping.go#L630
