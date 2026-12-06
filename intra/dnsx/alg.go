@@ -90,7 +90,11 @@ var (
 	// nor served from the dnsx caches.
 	CacheLocalIPAnswers = false
 
-	cgnat4 = netip.MustParsePrefix("100.64.0.0/10")
+	cgnat4     = netip.MustParsePrefix("100.64.0.0/10")
+	// AlgPrefix4 is the IPv4 CGNAT prefix (RFC 6598) used for ALG IPv4 synthesis.
+	AlgPrefix4 = cgnat4
+	// AlgPrefix6 is the IPv6 prefix (RFC 8215: 64:ff9b:1:da19:100::/80) used for ALG IPv6 synthesis.
+	AlgPrefix6 = netip.MustParsePrefix("64:ff9b:1:da19:100::/80")
 
 	errAlgNoTransport    = errors.New("no alg transport")
 	errAlgNotAvail       = errors.New("no valid alg ips")
@@ -135,6 +139,24 @@ func hasLocalIPAnswer(ans *dns.Msg) bool {
 	return false
 }
 
+// IsAlgIP reports whether ip falls within an ALG-synthesized prefix.
+// The IPv6 ALG prefix (64:ff9b:1:da19:100::/80) is matched unconditionally;
+// the IPv4 CGNAT prefix (100.64.0.0/10) is matched only when includeV4 is true
+// (i.e., when ALG translation is active, to avoid false positives on real CGNAT).
+func IsAlgIP(ip netip.Addr, includeV4 bool) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	u := ip.Unmap()
+	if !u.IsValid() {
+		return false
+	}
+	if u.Is6() {
+		return AlgPrefix6.Contains(u)
+	}
+	return includeV4 && AlgPrefix4.Contains(u)
+}
+
 // FirstCsvToken returns the first entry of a csv list, trimmed of spaces.
 // Used by OriginalAddr implementations.
 func FirstCsvToken(csv string) string {
@@ -162,6 +184,8 @@ type Gateway interface {
 	RDNSBL(maybeAlg netip.Addr) (blocklistcsv string)
 	// translate overwrites ip answers to alg ip & fixed ip answers
 	translate(tr, fix bool)
+	// Translating returns true if ALG IP translation is active.
+	Translating() bool
 	// splitTunnel sets per-app split tunneling on
 	splitTunnel()
 	// fixedTransport returns true if split tunneling is enforced via dnsx.Fixed
@@ -1131,6 +1155,10 @@ func (t *dnsgateway) translate(tr, fix bool) {
 	prevtr := t.mod.Swap(tr)
 	prevfix := t.fix.Swap(fix)
 	log.I("alg: translate? prevtr(%t) > nowtr(%t); prevfix(%t) > nowfix(%t)", prevtr, tr, prevfix, fix)
+}
+
+func (t *dnsgateway) Translating() bool {
+	return t.mod.Load()
 }
 
 func (t *dnsgateway) splitTunnel() {
