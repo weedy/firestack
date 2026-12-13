@@ -620,6 +620,9 @@ func (h *baseHandler) oneRealIPPort(realips []netip.Addr, origipp netip.AddrPort
 	if first := makeIPPorts(h.resolver, realips, origipp, maybeIncludeOrig, 1); len(first) > 0 {
 		return first[0]
 	}
+	if _, isLocal464 := undoLocal464(h.resolver, origipp.Addr()); isLocal464 {
+		return netip.AddrPort{}
+	}
 	return origipp
 }
 
@@ -650,12 +653,15 @@ func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, mayb
 	want46 := cantranslate && (only6 || force46)
 
 	origip := origipp.Addr().Unmap()
+	origip, origIsLocal464 := undoLocal464(r, origip)
 	origport := origipp.Port()
 	orig4 := origip.Is4()
 	orig6 := origip.Is6()
-	origippUnmapped := origipp
+	var origippUnmapped netip.AddrPort
 	if origip.IsValid() {
 		origippUnmapped = netip.AddrPortFrom(origip, origport)
+	} else if !origIsLocal464 {
+		origippUnmapped = origipp
 	}
 
 	pref4, pref6 := use4, use6
@@ -679,7 +685,7 @@ func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, mayb
 	var primary, secondary []netip.AddrPort
 	// override alg-ip with the real-ips, keeping preferred family ahead of fail-safe/translated fallbacks
 	for _, v := range ips { // may contain unspecified ips
-		v = v.Unmap()
+		v, _ = undoLocal464(r, v)
 		if !ipok(v) {
 			continue
 		}
@@ -788,7 +794,25 @@ func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, mayb
 		}
 		return []netip.AddrPort{origipp46, origippUnmapped}
 	}
+	if !origippUnmapped.IsValid() {
+		return nil
+	}
 	return []netip.AddrPort{origippUnmapped}
+}
+
+// undoLocal464 de-NATs a tunnel-local Local464Resolver IPv6 address back to its embedded IPv4.
+// Returns (v4, true) if valid, (netip.Addr{}, true) if it is a Local464 address that cannot be
+// de-NATted (must never be dialed raw), or (ip, false) if it is not a Local464 address.
+func undoLocal464(r dnsx.Resolver, ip netip.Addr) (netip.Addr, bool) {
+	ip = ip.Unmap()
+	if r == nil || !ip.Is6() || !r.IsNat64(dnsx.Local464Resolver, ip) {
+		return ip, false
+	}
+	v4 := r.X64(dnsx.Local464Resolver, ip).Unmap()
+	if ipok(v4) && v4.Is4() {
+		return v4, true
+	}
+	return netip.Addr{}, true
 }
 
 func ipok(v netip.Addr) bool {
@@ -875,7 +899,11 @@ func filterFamilyForDialing(r dnsx.Resolver, ipcsv string) (included []netip.Add
 			invalids++
 			continue
 		}
-		ip = ip.Unmap()
+		ip, wasLocal464 := undoLocal464(r, ip)
+		if wasLocal464 && !ipok(ip) {
+			invalids++
+			continue
+		}
 		if use4 && ip.Is4() {
 			filtered = append(filtered, ip)
 			has4 = true
