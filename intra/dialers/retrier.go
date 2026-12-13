@@ -25,6 +25,7 @@ package dialers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -61,6 +62,8 @@ const (
 	// max timeout (for ReadFrom, before WriteTo) for desync to complete
 	uploadTimeoutForDownload = 3 * time.Second
 )
+
+var errNilAddr = errors.New("retrier: nil remote addr")
 
 // ippPins maintains a limited-time mapping between ip:port addresses and dialer IDs.
 // TODO: invalidate cache on network changes.
@@ -148,6 +151,12 @@ func calcTimeout(rtt time.Duration, spread uint16) time.Duration {
 // `dialer` will be used to establish the connection.
 // `addr` is the destination.
 func DialWithSplitRetry(d *protect.RDial, laddr, raddr *net.TCPAddr) (*retrier, error) {
+	if d == nil {
+		return nil, errNoDialer
+	}
+	if raddr == nil {
+		return nil, errNilAddr
+	}
 	r := &retrier{
 		dialers:    []protect.RDialer{d},
 		dialerOpts: settings.GetDialerOpts(),
@@ -198,6 +207,9 @@ func reprioritize(ds []protect.RDialer, ipp netip.AddrPort) []protect.RDialer {
 func DialAny(ds []protect.RDialer, laddr, raddr net.Addr) (*retrier, error) {
 	if len(ds) <= 0 {
 		return nil, errNoDialer
+	}
+	if raddr == nil || core.IsNil(raddr) {
+		return nil, errNilAddr
 	}
 
 	remote := asAddrPort(raddr)
@@ -312,17 +324,36 @@ func (r *retrier) dialStratLocked() (strat int32, err error) {
 }
 
 func (r *retrier) dialerID() string {
+	if len(r.dialers) <= 0 {
+		return ""
+	}
 	di := 0
 	if r.multidial {
 		di = min(max(di, r.nextDialerIdx-1), len(r.dialers)-1)
 	}
-	return r.dialers[di].ID()
+	if di < 0 || di >= len(r.dialers) {
+		return ""
+	}
+	d := r.dialers[di]
+	if d == nil || core.IsNil(d) {
+		return ""
+	}
+	return d.ID()
+}
+
+// connLocalAddr safely reads r.conn under r.mu and returns its local address.
+func (r *retrier) connLocalAddr() net.Addr {
+	r.mu.Lock()
+	c := r.conn
+	r.mu.Unlock()
+	return laddr(c)
 }
 
 // dialLocked establishes a new connection to r.raddr and closes existing, if any.
 // Sets r.conn on non-errors and timeout as calculated from round-trip time.
 func (r *retrier) dialLocked() error {
 	clos(r.conn) // close existing connection, if any
+	r.conn = nil
 
 	strat, err := r.dialStratLocked()
 	if err != nil {
@@ -370,6 +401,9 @@ func (r *retrier) isSplitStrat() bool {
 // dialStrat returns a core.DuplexConn to r.raddr using a specified strategy, strat,
 // which is one of the settings.Split* constants.
 func (r *retrier) doDialLocked(dialStrat int32) (protect.Conn, error) {
+	if r.raddr == nil || core.IsNil(r.raddr) {
+		return nil, errNilAddr
+	}
 	if r.multidial {
 		var errs error
 		if r.nextDialerIdx >= len(r.dialers) && r.retryCount < r.maxRetries {
@@ -379,6 +413,11 @@ func (r *retrier) doDialLocked(dialStrat int32) (protect.Conn, error) {
 		}
 		for r.nextDialerIdx < len(r.dialers) {
 			d := r.dialers[r.nextDialerIdx]
+			if d == nil || core.IsNil(d) {
+				r.nextDialerIdx++
+				errs = core.JoinErr(errs, errNoDialer)
+				continue
+			}
 			c, err := protect.Dial(d, r.laddr, r.raddr)
 			logeif(err)("retrier: mult: #%d/%d dial(%s: %s) %s=>%s; err? %v",
 				r.nextDialerIdx, len(r.dialers), d.ID(), r.dialerOpts, laddr(c), r.raddr, err)
@@ -394,6 +433,9 @@ func (r *retrier) doDialLocked(dialStrat int32) (protect.Conn, error) {
 		return nil, core.OneErr(errs, errNoDialer)
 	}
 
+	if len(r.dialers) <= 0 || r.dialers[0] == nil || core.IsNil(r.dialers[0]) {
+		return nil, errNoDialer
+	}
 	di := r.dialers[0] // always use the first dialer when not multidialing
 
 	network := r.raddr.Network()
@@ -476,9 +518,16 @@ func (r *retrier) Read(buf []byte) (n int, err error) {
 
 	r.mu.Lock()
 	c := r.conn // r.conn may be provisional or final connection
+	rdeadline := r.readDeadline
+	done := r.retryCompleted()
 	r.mu.Unlock()
 
 	if c != nil {
+		// Re-apply caller's read deadline on every Read after retry completes
+		// so deadline extensions remain effective without clobbering retry readWait.
+		if done {
+			_ = c.SetReadDeadline(rdeadline)
+		}
 		for reads := range maxEmptyReads {
 			n, err = c.Read(buf)
 			if n == 0 && err == nil { // no data and no error
@@ -670,6 +719,7 @@ func (r *retrier) Write(b []byte) (int, error) {
 
 	r.mu.Lock()
 	c := r.conn // retry has completed, so r.conn is final and may not need locking?
+	wdeadline := r.writeDeadline
 	r.mu.Unlock()
 	if c == nil {
 		cerr := log.EE("retrier: write: %s: [] => %s (b: %d, tee: %d), not retrying, but no conn; after: %s",
@@ -677,6 +727,8 @@ func (r *retrier) Write(b []byte) (int, error) {
 		return 0, core.JoinErr(cerr, errNilConn)
 	}
 
+	// Re-apply caller's write deadline on every Write.
+	_ = c.SetWriteDeadline(wdeadline)
 	n, err := c.Write(b)
 	if err != nil {
 		err = log.EE("retrier: write: %s: [%s=>%s]; b: %d/%d (retried? %t); after: %s; err? %v",
@@ -699,7 +751,7 @@ func (r *retrier) WriteTo(w io.Writer) (bytes int64, err error) {
 		err = e
 		done := r.retryCompleted()
 		logeif(e)("retrier: writerto: %s: copyOnce #%d (done? %t) %s<=%s; sz: %d/%d; err: %v",
-			r.dialerID(), copies, done, laddr(r.conn), r.raddr, b, bytes, e)
+			r.dialerID(), copies, done, r.connLocalAddr(), r.raddr, b, bytes, e)
 		if e != nil {
 			return bytes, e
 		} // TODO: return after first copyOnce if strat is RetryNever?
@@ -746,8 +798,8 @@ func (r *retrier) WriteTo(w io.Writer) (bytes int64, err error) {
 	}
 
 	if !optimizedWriteTo {
-		// write to w from c until EOF
-		b, err = core.Stream(w, c)
+		// Stream via r (not raw c) so r.Read's per-call deadline enforcement applies.
+		b, err = core.Stream(w, r)
 		bytes += b
 	}
 
@@ -777,7 +829,7 @@ func (r *retrier) ReadFrom(reader io.Reader) (bytes int64, err error) {
 		err = e
 		done := r.retryCompleted()
 		logeif(e)("retrier: readfrom: %s: copyOnce #%d (done? %t) %s<=%s; sz: %d/%d; err: %v",
-			r.dialerID(), copies, done, laddr(r.conn), r.raddr, b, bytes, e)
+			r.dialerID(), copies, done, r.connLocalAddr(), r.raddr, b, bytes, e)
 		if e != nil {
 			return bytes, e
 		}
@@ -842,8 +894,8 @@ func (r *retrier) ReadFrom(reader io.Reader) (bytes int64, err error) {
 	}
 
 	if !optimizedReadFrom {
-		// read from reader into c until EOF
-		b, err = core.Stream(c, reader)
+		// Stream via r (not raw c) so r.Write's per-call deadline enforcement applies.
+		b, err = core.Stream(r, reader)
 		bytes += b
 	}
 

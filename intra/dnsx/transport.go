@@ -844,6 +844,11 @@ runagain:
 		}
 		err = core.OneErr(err, errNoAnswer)
 		smm.Msg = err.Error()
+		if ans1 != nil {
+			res2 = ans1
+		} else if nonalg != nil && !isAlgErr(err) {
+			res2 = nonalg
+		}
 		// both err and res2 are set when res2 has rcode error or servfail
 		// summary latency, ips, response, status already set by transport t
 		return res2, smm.ID, err
@@ -891,7 +896,7 @@ runagain:
 
 	realips := Netip2Csv(xdns.IPs(nonalg))
 	// ans1 is upstream answer... does upstream block?
-	ansblocked := xdns.AQuadAUnspecified(ans1)
+	ansblocked := isUpstreamSinkholed(ans1, isLocalhost(qname) || isUndelegatedDomain(r.LocalDomains(), qname))
 
 	if log.Verbose {
 		log.V4(smm.FID, "dns: fwd: 7 for %s[%s] (fid: %s); query %s:%d, r%d, onQueryTime: %s / onAnswerTime: %s, ips: %s; smm[data: %s, status: %d]; new-ans? %t, blocklists? %t, blocked? %t",
