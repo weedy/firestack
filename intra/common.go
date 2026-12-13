@@ -674,7 +674,7 @@ func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, mayb
 
 	var origipp46 netip.AddrPort
 	if want46 && orig4 && ipok(origip) {
-		if v6 := r.X46(dnsx.System, origip); ipok(v6) {
+		if v6 := x46System(r, origip); ipok(v6) {
 			origipp46 = netip.AddrPortFrom(v6, origport)
 		}
 	}
@@ -695,7 +695,7 @@ func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, mayb
 		}
 		if v.Is4() {
 			if want46 {
-				if v6 := r.X46(dnsx.System, v); ipok(v6) {
+				if v6 := x46System(r, v); ipok(v6) {
 					ap6 := netip.AddrPortFrom(v6, origport)
 					if force46 {
 						primary = append(primary, ap6)
@@ -815,6 +815,19 @@ func undoLocal464(r dnsx.Resolver, ip netip.Addr) (netip.Addr, bool) {
 	return netip.Addr{}, true
 }
 
+// x46System synthesizes an upstream NAT64 IPv6 address for ip4 via dnsx.System,
+// rejecting any tunnel-local Local464Resolver prefix (64:ff9b:1:fffe::/96).
+func x46System(r dnsx.Resolver, ip4 netip.Addr) netip.Addr {
+	if r == nil || !ipok(ip4) || !ip4.Is4() {
+		return netip.Addr{}
+	}
+	v6 := r.X46(dnsx.System, ip4).Unmap()
+	if !ipok(v6) || r.IsNat64(dnsx.Local464Resolver, v6) {
+		return netip.Addr{}
+	}
+	return v6
+}
+
 func ipok(v netip.Addr) bool {
 	return v.IsValid() && !v.IsUnspecified()
 }
@@ -922,7 +935,7 @@ func filterFamilyForDialing(r dnsx.Resolver, ipcsv string) (included []netip.Add
 		// apply current dns64 prefix since there's no other v6 to dial
 		for _, ip := range unfiltered {
 			if ip.Is4() {
-				if v6 := r.X46(dnsx.System, ip); ipok(v6) {
+				if v6 := x46System(r, ip); ipok(v6) {
 					filtered = append(filtered, v6)
 					has6 = true
 					translated = true

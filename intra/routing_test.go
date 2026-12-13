@@ -868,3 +868,80 @@ func TestFilterFamilyForDialingLocal464(t *testing.T) {
 		t.Fatalf("got included=%v, want [%v %v]", included, want1, want2)
 	}
 }
+
+func TestMakeIPPortsAndFilterRejectPoisonedX46Local464(t *testing.T) {
+	saveRoutingGlobals(t)
+
+	local464Pfx := netip.MustParsePrefix("64:ff9b:1:fffe::/96")
+	r := newLocal464TestResolver()
+	r.x46Fn = func(id string, ip4 netip.Addr) netip.Addr {
+		if !ip4.Is4() {
+			return netip.Addr{}
+		}
+		b := ip4.As4()
+		return netip.AddrFrom16([16]byte{
+			0x00, 0x64, 0xff, 0x9b,
+			0x00, 0x01, 0xff, 0xfe,
+			0, 0, 0, 0,
+			b[0], b[1], b[2], b[3],
+		})
+	}
+
+	v4 := netip.MustParseAddr("1.2.3.4")
+	orig := netip.AddrPortFrom(v4, 443)
+	ips := []netip.Addr{v4}
+
+	cases := []struct {
+		name  string
+		setup func()
+	}{
+		{
+			name: "PtModeForce",
+			setup: func() {
+				dialers.IPProtos(settings.IP46)
+				settings.PtMode.Store(settings.PtModeForce)
+			},
+		},
+		{
+			name: "IPv6Only_PtModeAuto",
+			setup: func() {
+				dialers.IPProtos(settings.IP6)
+				settings.PtMode.Store(settings.PtModeAuto)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup()
+
+			got := makeIPPorts(r, ips, orig, true, 0)
+			if len(got) != 1 || got[0] != orig {
+				t.Fatalf("makeIPPorts() = %v, want [%v]", got, orig)
+			}
+			for _, ap := range got {
+				if local464Pfx.Contains(ap.Addr().Unmap()) {
+					t.Fatalf("makeIPPorts() leaked Local464 address %v", ap)
+				}
+			}
+		})
+	}
+
+	dialers.IPProtos(settings.IP6)
+	settings.PtMode.Store(settings.PtModeAuto)
+	included, excluded, fallback := filterFamilyForDialing(r, "1.2.3.4")
+	if !fallback {
+		t.Fatalf("expected fallback=true for IPv6-only with poisoned X46, got false")
+	}
+	if len(excluded) != 0 {
+		t.Fatalf("expected empty excluded, got %v", excluded)
+	}
+	if len(included) != 1 || included[0] != v4 {
+		t.Fatalf("filterFamilyForDialing() = %v, want [%v]", included, v4)
+	}
+	for _, ip := range included {
+		if local464Pfx.Contains(ip.Unmap()) {
+			t.Fatalf("filterFamilyForDialing() leaked Local464 address %v", ip)
+		}
+	}
+}
