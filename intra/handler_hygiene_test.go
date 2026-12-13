@@ -564,3 +564,169 @@ func TestTCPNatBoundedEviction(t *testing.T) {
 		}
 	})
 }
+
+type fakeEstablishConn struct {
+	net.Conn
+	closed atomic.Int32
+	open   bool
+	estErr error
+}
+
+func (c *fakeEstablishConn) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func (c *fakeEstablishConn) Establish() (bool, error) {
+	return c.open, c.estErr
+}
+
+type fakeCloseNetConn struct {
+	net.Conn
+	closed atomic.Int32
+}
+
+func (c *fakeCloseNetConn) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func TestTCPHandlerReverseProxyClosesOnEstablishFailure(t *testing.T) {
+	saveFlowSettings(t)
+	settings.BlockMode.Store(settings.BlockModeFilter)
+	settings.Loopingback.Store(false)
+
+	to := netip.MustParseAddrPort("10.0.0.2:443")
+	from := netip.MustParseAddrPort("93.184.216.34:54321")
+
+	newTCP := func(l FlowListener) *tcpHandler {
+		return &tcpHandler{
+			baseHandler: newTestBaseHandler(t, l, false),
+			nat:         newTCPNat(),
+		}
+	}
+
+	t.Run("establish_failure_closes_both_and_queues_summary", func(t *testing.T) {
+		h := newTCP(&fakeFlowListener{
+			in: &Mark{CID: "c-rev-fail", UID: "10123", PIDCSV: ipn.Ingress},
+		})
+		gconn := &fakeEstablishConn{open: false, estErr: errors.New("handshake failed")}
+		in := &fakeCloseNetConn{}
+
+		if ok := h.reverseProxy(gconn, in, to, from); ok {
+			t.Fatalf("expected reverseProxy to return false on !Establish")
+		}
+		if gconn.closed.Load() != 1 {
+			t.Fatalf("expected gconn closed once, got %d", gconn.closed.Load())
+		}
+		if in.closed.Load() != 1 {
+			t.Fatalf("expected in closed once, got %d", in.closed.Load())
+		}
+		select {
+		case smm := <-h.smmch:
+			if smm.ID != "c-rev-fail" {
+				t.Fatalf("unexpected summary ID: %q", smm.ID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for queued summary")
+		}
+	})
+
+	t.Run("blocked_pid_closes_both", func(t *testing.T) {
+		h := newTCP(&fakeFlowListener{
+			in: &Mark{CID: "c-rev-block", UID: "10123", PIDCSV: ipn.Block},
+		})
+		gconn := &fakeEstablishConn{open: true}
+		in := &fakeCloseNetConn{}
+
+		h.reverseProxy(gconn, in, to, from)
+		if gconn.closed.Load() != 1 {
+			t.Fatalf("expected blocked gconn closed once, got %d", gconn.closed.Load())
+		}
+		if in.closed.Load() != 1 {
+			t.Fatalf("expected blocked in closed once, got %d", in.closed.Load())
+		}
+		select {
+		case smm := <-h.smmch:
+			if smm.ID != "c-rev-block" {
+				t.Fatalf("unexpected summary ID: %q", smm.ID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for blocked summary")
+		}
+	})
+
+	t.Run("typed_nil_gtcpconn_safe", func(t *testing.T) {
+		h := newTCP(&fakeFlowListener{
+			in: &Mark{CID: "c-rev-nil", UID: "10123", PIDCSV: ipn.Ingress},
+		})
+		var gconn *netstack.GTCPConn
+		in := &fakeCloseNetConn{}
+		if ok := h.ReverseProxy(gconn, in, to, from); ok {
+			t.Fatalf("expected ReverseProxy to return false on nil gconn")
+		}
+		if in.closed.Load() != 1 {
+			t.Fatalf("expected in closed once on nil gconn, got %d", in.closed.Load())
+		}
+	})
+}
+
+func TestTCPHandlerNatAssocBeforeForward(t *testing.T) {
+	h := &tcpHandler{
+		baseHandler: newTestBaseHandler(t, &fakeFlowListener{}, false),
+		nat:         newTCPNat(),
+	}
+
+	pid := ipn.Exit
+	src := netip.MustParseAddrPort("10.0.0.2:41000")
+	target := netip.MustParseAddrPort("93.184.216.34:443")
+	dstlocal1 := net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.10:51001"))
+	dstlocal2 := net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.10:51002"))
+
+	c1Local, c1LocalPeer := net.Pipe()
+	c1Remote, c1RemotePeer := net.Pipe()
+	t.Cleanup(func() {
+		_ = c1Local.Close()
+		_ = c1LocalPeer.Close()
+		_ = c1Remote.Close()
+		_ = c1RemotePeer.Close()
+	})
+
+	smm1 := tcpSummary("c-nat-1", "10123", src.Addr(), target.Addr())
+	smm1.PID = pid
+
+	// Associate before launching forward, matching tcpHandler.handle.
+	h.natAssoc(smm1.PID, src, dstlocal1)
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		h.forward(c1Local, c1Remote, smm1)
+	}()
+
+	// While forward is still blocked/active, natLookup must resolve dstlocal1.
+	got := h.natLookup(pid, src, target)
+	want1 := netip.MustParseAddrPort("192.0.2.10:51001")
+	if got != want1 {
+		t.Fatalf("natLookup while forward active = %v, want %v", got, want1)
+	}
+
+	// A newer connection associates dstlocal2.
+	h.natAssoc(pid, src, dstlocal2)
+	want2 := netip.MustParseAddrPort("192.0.2.10:51002")
+	if got2 := h.natLookup(pid, src, target); got2 != want2 {
+		t.Fatalf("natLookup after newer assoc = %v, want %v", got2, want2)
+	}
+
+	// Closing the older connection later must not overwrite the newer natAssoc entry.
+	_ = c1LocalPeer.Close()
+	_ = c1RemotePeer.Close()
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for older forward to exit")
+	}
+
+	if gotAfter := h.natLookup(pid, src, target); gotAfter != want2 {
+		t.Fatalf("older connection close overwrote natAssoc: got %v, want %v", gotAfter, want2)
+	}
+}

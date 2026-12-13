@@ -283,7 +283,21 @@ func (h *tcpHandler) handleError(gconn core.MinConn, src, dst netip.AddrPort, er
 	h.queueSummary(smm.done(err))
 }
 
+type establishConn interface {
+	net.Conn
+	Establish() (bool, error)
+}
+
 func (h *tcpHandler) ReverseProxy(gconn *netstack.GTCPConn, in net.Conn, to, from netip.AddrPort) (open bool) {
+	return h.reverseProxy(gconn, in, to, from)
+}
+
+func (h *tcpHandler) reverseProxy(gconn establishConn, in net.Conn, to, from netip.AddrPort) (open bool) {
+	if core.IsNil(gconn) {
+		clos(in)
+		return false
+	}
+
 	fm := h.onInflow(to, from)
 	cid, uid, _, pids := h.judge(fm)
 	smm := tcpSummary(cid, uid, to.Addr(), from.Addr())
@@ -303,6 +317,7 @@ func (h *tcpHandler) ReverseProxy(gconn *netstack.GTCPConn, in net.Conn, to, fro
 	if open, err := gconn.Establish(); !open {
 		err = log.EE4(cid, "tcp: %s [%s]: reverse: gconn.Est, err %v; %s => %s for %s",
 			cid, uid, err, to, from, uid)
+		clos(gconn, in)
 		h.queueSummary(smm.done(err))
 		return false
 	}
@@ -592,14 +607,13 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 	h.loopAssoc(smm)
 
 	dstlocal := dst.LocalAddr()
+	if eim {
+		h.natAssoc(smm.PID, src, dstlocal)
+	}
 	core.Go("tcp.forward."+smm.ID, func() {
 		defer h.loopUnassoc(smm)
 		h.flowing(smm)
 		h.forward(gconn, rwext{dst, tcptimeout}, smm) // src always *gonet.TCPConn
-		// TODO: assoc if forward was successful
-		if eim {
-			h.natAssoc(smm.PID, src, dstlocal)
-		}
 	})
 
 	log.I4(smm.ID, "tcp: %s dialed %s proxy(%s) %s => %v (bind? %t / bindaddr? %s) for %s; rtt? %s",
