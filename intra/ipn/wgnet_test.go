@@ -26,7 +26,7 @@ func TestUnmapLocal464(t *testing.T) {
 	}{
 		{
 			name:      "valid local464",
-			in:        netip.MustParseAddr("64:ff9b:1:fffe::102:304"),
+			in:        netip.MustParseAddr("64:ff9b:1:fffe::1.2.3.4"),
 			wantAddr:  netip.MustParseAddr("1.2.3.4"),
 			wantValid: true,
 			wantLocal: true,
@@ -39,11 +39,18 @@ func TestUnmapLocal464(t *testing.T) {
 			wantLocal: true,
 		},
 		{
-			name:      "well-known nat64 prefix untouched",
-			in:        netip.MustParseAddr("64:ff9b::102:304"),
-			wantAddr:  netip.MustParseAddr("64:ff9b::102:304"),
+			name:      "valid rfc6052 nat64",
+			in:        netip.MustParseAddr("64:ff9b::8.8.8.8"),
+			wantAddr:  netip.MustParseAddr("8.8.8.8"),
 			wantValid: true,
-			wantLocal: false,
+			wantLocal: true,
+		},
+		{
+			name:      "unspecified rfc6052 nat64",
+			in:        netip.MustParseAddr("64:ff9b::"),
+			wantAddr:  netip.Addr{},
+			wantValid: false,
+			wantLocal: true,
 		},
 		{
 			name:      "regular ipv6 untouched",

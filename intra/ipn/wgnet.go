@@ -41,13 +41,17 @@ var (
 
 	// Matches intra/x64/dns64.go ofLocal464 (64:ff9b:1:fffe::/96) without creating an import cycle.
 	local464Prefix = netip.MustParsePrefix("64:ff9b:1:fffe::/96")
+	// Matches RFC 6052 well-known NAT64 prefix (64:ff9b::/96) synthesized by upstream DNS64 resolvers.
+	rfc6052Prefix = netip.MustParsePrefix("64:ff9b::/96")
 )
 
-// unmapLocal464 extracts the embedded IPv4 address from a Local464 NAT64 address.
-// Returns (v4, true) if ip is in local464Prefix (with v4 invalid if unspecified), or (unmapped, false) otherwise.
+// unmapLocal464 extracts the embedded IPv4 address from a Local464 (64:ff9b:1:fffe::/96)
+// or RFC 6052 well-known NAT64 (64:ff9b::/96) address.
+// Returns (v4, true) if ip is in local464Prefix or rfc6052Prefix (with v4 invalid if unspecified),
+// or (unmapped, false) otherwise.
 func unmapLocal464(ip netip.Addr) (netip.Addr, bool) {
 	ip = ip.Unmap()
-	if !ip.Is6() || !local464Prefix.Contains(ip) {
+	if !ip.Is6() || (!local464Prefix.Contains(ip) && !rfc6052Prefix.Contains(ip)) {
 		return ip, false
 	}
 	b := ip.As16()
