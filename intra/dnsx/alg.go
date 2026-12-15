@@ -95,6 +95,10 @@ var (
 	AlgPrefix4 = cgnat4
 	// AlgPrefix6 is the IPv6 prefix (RFC 8215: 64:ff9b:1:da19:100::/80) used for ALG IPv6 synthesis.
 	AlgPrefix6 = netip.MustParsePrefix("64:ff9b:1:da19:100::/80")
+	// nat64WkpPrefix matches RFC 6052 well-known NAT64 prefix (64:ff9b::/96).
+	nat64WkpPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	// local464Prefix matches Firestack's Local464Resolver prefix (64:ff9b:1:fffe::/96).
+	local464Prefix = netip.MustParsePrefix("64:ff9b:1:fffe::/96")
 
 	errAlgNoTransport    = errors.New("no alg transport")
 	errAlgNotAvail       = errors.New("no valid alg ips")
@@ -2323,6 +2327,21 @@ func (t *dnsgateway) maybeUndoLocalNat64Locked(realips ...netip.Addr) (unnateds 
 	return copyUniq(unnateds)
 }
 
+// unmapNat64 extracts the embedded IPv4 address from an RFC 6052 well-known
+// (64:ff9b::/96) or Local464Resolver (64:ff9b:1:fffe::/96) NAT64 IPv6 address.
+func unmapNat64(ip netip.Addr) (netip.Addr, bool) {
+	ip = ip.Unmap()
+	if !ip.Is6() || (!nat64WkpPrefix.Contains(ip) && !local464Prefix.Contains(ip)) {
+		return netip.Addr{}, false
+	}
+	a16 := ip.As16()
+	v4 := netip.AddrFrom4([4]byte(a16[12:16]))
+	if !v4.IsValid() || v4.IsUnspecified() {
+		return netip.Addr{}, false
+	}
+	return v4, true
+}
+
 func (t *dnsgateway) ptrLocked(maybeAlg netip.Addr, uid, fid, tid string, useptr bool) (domains []string) {
 	alivedoms := true
 	hasnatdoms := false
@@ -2343,19 +2362,29 @@ func (t *dnsgateway) ptrLocked(maybeAlg netip.Addr, uid, fid, tid string, useptr
 		hasdoms = hasnatdoms
 	}
 	if useptr && !hasnatdoms {
-		if ansList, ok := t.ptr[unmapped]; ok {
-			// translate from realip only if not in mod mode
-			// for useptr, s/xalive/xall/
-			// multiple domains may share the same real IP; aggregate from all entries.
-			for _, ans := range ansList {
-				domains = append(domains, domainsFor(ans, tid, uid, unmapped, xalive /*prefer fresh mapping */)...)
-			}
-			hasdoms = len(domains) > 0
-			if !hasdoms {
+		lookupPtr := func(ip netip.Addr) {
+			if ansList, ok := t.ptr[ip]; ok {
+				// translate from realip only if not in mod mode
+				// for useptr, s/xalive/xall/
+				// multiple domains may share the same real IP; aggregate from all entries.
 				for _, ans := range ansList {
-					domains = append(domains, domainsFor(ans, tid, uid, unmapped, xall /*useptr == true */)...)
+					domains = append(domains, domainsFor(ans, tid, uid, ip, xalive /*prefer fresh mapping */)...)
 				}
-				alivedoms = false
+				hasdoms = len(domains) > 0
+				if !hasdoms {
+					for _, ans := range ansList {
+						domains = append(domains, domainsFor(ans, tid, uid, ip, xall /*useptr == true */)...)
+					}
+					alivedoms = false
+				} else {
+					alivedoms = true
+				}
+			}
+		}
+		lookupPtr(unmapped)
+		if len(domains) == 0 && unmapped.Is6() {
+			if v4, ok4 := unmapNat64(unmapped); ok4 {
+				lookupPtr(v4)
 			}
 		}
 		hasdoms = len(domains) > 0

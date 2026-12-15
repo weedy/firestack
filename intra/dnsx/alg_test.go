@@ -477,3 +477,108 @@ func TestGatewayTranslating(t *testing.T) {
 		t.Fatalf("Translating() should be false after translate(false, false)")
 	}
 }
+type mockRdnsForAlg struct {
+	RdnsResolver
+}
+
+func (m *mockRdnsForAlg) IsDnsAddr(ip netip.Addr) bool {
+	return false
+}
+
+func TestPtrLockedNat64Fallback(t *testing.T) {
+	v4 := mustAddr("74.125.0.37")
+	wkp6 := mustAddr("64:ff9b::4a7d:25")
+	local464 := mustAddr("64:ff9b:1:fffe::4a7d:25")
+	unspecWkp6 := mustAddr("64:ff9b::")
+	regular6 := mustAddr("2001:4860:4860::8888")
+	uid := "10208"
+	tid := "t1"
+	fid := "f1"
+
+	makePtrGateway := func(domain string, ttl time.Time) *dnsgateway {
+		g := NewDNSGateway(context.Background(), nil, &mockRdnsForAlg{}, nil)
+		g.Lock()
+		g.ptr[v4] = []*baseans{
+			{
+				domains: NewXdomains(tid, uid, []string{domain}, ttl),
+				ttl:     ttl,
+			},
+		}
+		// Seed adversarial entries for embedded-zero / regular-v6 suffix IPs
+		// to verify unmapNat64 rejects them rather than missing from t.ptr.
+		g.ptr[mustAddr("0.0.0.0")] = []*baseans{
+			{
+				domains: NewXdomains(tid, uid, []string{"unspec.example.com"}, time.Now().Add(time.Minute)),
+				ttl:     time.Now().Add(time.Minute),
+			},
+		}
+		g.ptr[mustAddr("0.0.136.136")] = []*baseans{
+			{
+				domains: NewXdomains(tid, uid, []string{"regular6-suffix.example.com"}, time.Now().Add(time.Minute)),
+				ttl:     time.Now().Add(time.Minute),
+			},
+		}
+		g.Unlock()
+		return g
+	}
+
+	assertDomains := func(t *testing.T, got []string, want ...string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("got domains %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("got[%d] = %q, want %q", i, got[i], want[i])
+			}
+		}
+	}
+
+	t.Run("fresh_wkp_nat64", func(t *testing.T) {
+		g := makePtrGateway("fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(wkp6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "fresh.example.com")
+	})
+
+	t.Run("expired_wkp_nat64", func(t *testing.T) {
+		g := makePtrGateway("expired.example.com", time.Now().Add(-time.Minute))
+		g.RLock()
+		got := g.ptrLocked(wkp6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "expired.example.com")
+	})
+
+	t.Run("fresh_local464", func(t *testing.T) {
+		g := makePtrGateway("local464-fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(local464, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "local464-fresh.example.com")
+	})
+
+	t.Run("expired_local464", func(t *testing.T) {
+		g := makePtrGateway("local464-expired.example.com", time.Now().Add(-time.Minute))
+		g.RLock()
+		got := g.ptrLocked(local464, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "local464-expired.example.com")
+	})
+
+	t.Run("unspecified_embedded_v4_no_match", func(t *testing.T) {
+		g := makePtrGateway("fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(unspecWkp6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got)
+	})
+
+	t.Run("regular_v6_no_fallback", func(t *testing.T) {
+		g := makePtrGateway("fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(regular6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got)
+	})
+}
