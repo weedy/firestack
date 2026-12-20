@@ -230,3 +230,53 @@ func TestWgtunListenerIgnoresFamilyMismatch(t *testing.T) {
 		t.Fatalf("status after real dial error = %s, want %s", pxstatus(got), pxstatus(TKO))
 	}
 }
+
+func TestShouldSendPing(t *testing.T) {
+	const base int64 = 100_000
+	tests := []struct {
+		name       string
+		then       int64
+		now        int64
+		wantSend   bool
+		wantRecent bool
+	}{
+		{
+			name:       "never sent",
+			then:       0,
+			now:        base,
+			wantSend:   true,
+			wantRecent: false,
+		},
+		{
+			name:       "elapsed under 5s",
+			then:       base,
+			now:        base + pingThresholdMillis - 1,
+			wantSend:   false,
+			wantRecent: true,
+		},
+		{
+			name:       "elapsed exactly 5s",
+			then:       base,
+			now:        base + pingThresholdMillis,
+			wantSend:   true,
+			wantRecent: false,
+		},
+		{
+			name:       "elapsed over 5s",
+			then:       base,
+			now:        base + pingThresholdMillis + 1,
+			wantSend:   true,
+			wantRecent: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSend, gotRecent := shouldSendPing(tc.then, tc.now)
+			if gotSend != tc.wantSend || gotRecent != tc.wantRecent {
+				t.Fatalf("shouldSendPing(%d, %d) = (send=%v, recent=%v), want (send=%v, recent=%v)",
+					tc.then, tc.now, gotSend, gotRecent, tc.wantSend, tc.wantRecent)
+			}
+		})
+	}
+}
