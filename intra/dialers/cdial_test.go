@@ -457,4 +457,96 @@ func TestCommondial2NetworkFiltering(t *testing.T) {
 			t.Fatalf("dialed = %v, want %v", dialed, want)
 		}
 	})
+
+	t.Run("unconstrained_skips_confirmed_nat64_when_use6_false", func(t *testing.T) {
+		defer func() {
+			IPProtos(settings.IP46)
+			settings.PtMode.Store(settings.PtModeAuto)
+		}()
+		IPProtos(settings.IP4)
+		settings.PtMode.Store(settings.PtModeAuto)
+
+		nat64 := netip.MustParseAddr("64:ff9b::192.0.2.10")
+		ipm = ipmap.NewIPMapFor(&mockIPMapper{})
+		ips := ipm.AddMany("nat64.example.com", []netip.Addr{nat64, v4})
+		ips.Confirm(nat64)
+		waitForConfirmed(t, ips, nat64)
+
+		var dialed []netip.AddrPort
+		connect := func(_ *protect.RDial, _ string, _, remote netip.AddrPort) (*net.TCPConn, error) {
+			dialed = append(dialed, remote)
+			return &net.TCPConn{}, nil
+		}
+
+		conn, err := commondial2[*protect.RDial, *net.TCPConn](nil, "tcp", "", "nat64.example.com:443", connect)
+		if err != nil || conn == nil {
+			t.Fatalf("commondial2 failed: conn=%v err=%v", conn, err)
+		}
+		want := []netip.AddrPort{netip.AddrPortFrom(v4, 443)}
+		if !slices.Equal(dialed, want) {
+			t.Fatalf("dialed = %v, want %v", dialed, want)
+		}
+	})
+
+	t.Run("unconstrained_oneiponly_preserves_fail_open_when_use6_false", func(t *testing.T) {
+		defer func() {
+			IPProtos(settings.IP46)
+			settings.PtMode.Store(settings.PtModeAuto)
+		}()
+		IPProtos(settings.IP4)
+		settings.PtMode.Store(settings.PtModeAuto)
+
+		ipm = ipmap.NewIPMapFor(&mockIPMapper{})
+		var dialed []netip.AddrPort
+		connect := func(_ *protect.RDial, _ string, _, remote netip.AddrPort) (*net.TCPConn, error) {
+			dialed = append(dialed, remote)
+			return &net.TCPConn{}, nil
+		}
+
+		conn, err := commondial2[*protect.RDial, *net.TCPConn](nil, "tcp", "", "[64:ff9b::192.0.2.10]:443", connect)
+		if err != nil || conn == nil {
+			t.Fatalf("commondial2 failed: conn=%v err=%v", conn, err)
+		}
+		want := []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("64:ff9b::192.0.2.10"), 443)}
+		if !slices.Equal(dialed, want) {
+			t.Fatalf("dialed = %v, want %v", dialed, want)
+		}
+	})
+
+	t.Run("fallback_loop_disconfirms_failed_candidates_and_clears_stale_set", func(t *testing.T) {
+		defer func() {
+			IPProtos(settings.IP46)
+			settings.PtMode.Store(settings.PtModeAuto)
+		}()
+		IPProtos(settings.IP46)
+		settings.PtMode.Store(settings.PtModeAuto)
+
+		nat64 := netip.MustParseAddr("64:ff9b::192.0.2.20")
+		ipm = ipmap.NewIPMapFor(&mockIPMapper{})
+		ips := ipm.AddMany("stale.example.com", []netip.Addr{nat64})
+
+		dialErr := errors.New("network unreachable")
+		connect := func(_ *protect.RDial, _ string, _, _ netip.AddrPort) (*net.TCPConn, error) {
+			return nil, dialErr
+		}
+
+		// maxFailLimit in ipmap is 8; Disconfirm clears once fails > max(2*sz, 8).
+		for i := 0; i < 10; i++ {
+			_, err := commondial2[*protect.RDial, *net.TCPConn](nil, "tcp", "", "stale.example.com:443", connect)
+			if !errors.Is(err, dialErr) && !errors.Is(err, errNoIps) {
+				t.Fatalf("iter %d: err = %v, want dialErr or errNoIps", i, err)
+			}
+			// Wait briefly for async Disconfirm goroutine to run.
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if ips.Empty() {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("expected stale IPSet to be cleared after repeated fallback failures, still has %v", ips.Addrs())
+	})
 }

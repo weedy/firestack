@@ -1308,6 +1308,9 @@ func (px *proxifier) RefreshProxies() string {
 	defer core.Recover(core.Exit11, "pxr.RefreshProxies")
 
 	ptot, ptotu := px.clearpins()
+	// Clear dialers cache (ipmap, ippPins, ttlcache) before spawning Refresh
+	// goroutines so stale NAT64/ipmap entries are dropped outside px.Lock().
+	dialers.Clear()
 
 	px.Lock()
 	defer px.Unlock()

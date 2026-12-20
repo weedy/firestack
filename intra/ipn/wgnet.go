@@ -62,30 +62,44 @@ func unmapLocal464(ip netip.Addr) (netip.Addr, bool) {
 	return v4, true
 }
 
-func filterDialAddrs(allAddrs []netip.Addr, port uint16, acceptV4, acceptV6 bool) []netip.AddrPort {
-	var addrs []netip.AddrPort
+type dialTarget struct {
+	orig netip.Addr
+	dst  netip.AddrPort
+}
+
+func filterDialTargets(allAddrs []netip.Addr, port uint16, acceptV4, acceptV6 bool) []dialTarget {
+	var addrs []dialTarget
 	for _, ip := range allAddrs {
-		ip = ip.Unmap()
-		if local464Prefix.Contains(ip) {
-			if v4, _ := unmapLocal464(ip); v4.IsValid() && acceptV4 {
-				addrs = append(addrs, netip.AddrPortFrom(v4, port))
+		orig := ip.Unmap()
+		if local464Prefix.Contains(orig) {
+			if v4, _ := unmapLocal464(orig); v4.IsValid() && acceptV4 {
+				addrs = append(addrs, dialTarget{orig: orig, dst: netip.AddrPortFrom(v4, port)})
 			}
 			continue
 		}
-		if rfc6052Prefix.Contains(ip) {
+		if rfc6052Prefix.Contains(orig) {
 			if acceptV6 {
-				addrs = append(addrs, netip.AddrPortFrom(ip, port))
+				addrs = append(addrs, dialTarget{orig: orig, dst: netip.AddrPortFrom(orig, port)})
 			}
 			if acceptV4 {
-				if v4, _ := unmapLocal464(ip); v4.IsValid() {
-					addrs = append(addrs, netip.AddrPortFrom(v4, port))
+				if v4, _ := unmapLocal464(orig); v4.IsValid() {
+					addrs = append(addrs, dialTarget{orig: orig, dst: netip.AddrPortFrom(v4, port)})
 				}
 			}
 			continue
 		}
-		if (ip.Is4() && acceptV4) || (ip.Is6() && acceptV6) {
-			addrs = append(addrs, netip.AddrPortFrom(ip, port))
+		if (orig.Is4() && acceptV4) || (orig.Is6() && acceptV6) {
+			addrs = append(addrs, dialTarget{orig: orig, dst: netip.AddrPortFrom(orig, port)})
 		}
+	}
+	return addrs
+}
+
+func filterDialAddrs(allAddrs []netip.Addr, port uint16, acceptV4, acceptV6 bool) []netip.AddrPort {
+	targets := filterDialTargets(allAddrs, port, acceptV4, acceptV6)
+	addrs := make([]netip.AddrPort, len(targets))
+	for i, tgt := range targets {
+		addrs[i] = tgt.dst
 	}
 	return addrs
 }
@@ -177,7 +191,7 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 		return nil, &net.OpError{Op: "dial", Err: reserr}
 	}
 
-	addrs := filterDialAddrs(allAddrs, uint16(port), acceptV4, acceptV6)
+	addrs := filterDialTargets(allAddrs, uint16(port), acceptV4, acceptV6)
 	if len(addrs) == 0 && len(allAddrs) != 0 {
 		log.W("wg: %s dial: no suitable address for %q / %v", tnet.id, host, allAddrs)
 		return nil, &net.OpError{Op: "dial", Err: errNoSuitableAddress}
@@ -191,7 +205,8 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 	}
 
 	var errs error
-	for i, raddr := range addrs {
+	for i, tgt := range addrs {
+		raddr := tgt.dst
 		laddr := laddr6 // laddr6 may be invalid
 		if raddr.Addr().Is4() {
 			laddr = laddr4 // laddr4 may be invalid
@@ -215,7 +230,12 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 			dialers.Confirm(host, raddr.Addr())
 			return c, nil
 		}
-		dialers.Disconfirm(host, raddr.Addr())
+		// Disconfirm the pre-unmapLocal464 address (e.g. 64:ff9b::...) as well as
+		// the dialed address when they differ, so stale NAT64 entries are cleared.
+		dialers.Disconfirm(host, tgt.orig)
+		if tgt.orig != raddr.Addr() {
+			dialers.Disconfirm(host, raddr.Addr())
+		}
 		errs = core.JoinErr(errs, err)
 	}
 	errs = core.OneErr(errs, errMissingAddress)
