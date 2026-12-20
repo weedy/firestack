@@ -2342,6 +2342,16 @@ func unmapNat64(ip netip.Addr) (netip.Addr, bool) {
 	return v4, true
 }
 
+// isSyntheticOrNat64 reports whether ip falls within a NAT64 prefix
+// (RFC 6052 well-known or Local464Resolver) or an ALG-synthesized prefix
+// (IPv6 RFC 8215 always; IPv4 CGNAT only when includeV4 is true).
+func isSyntheticOrNat64(ip netip.Addr, includeV4 bool) bool {
+	if _, ok := unmapNat64(ip); ok {
+		return true
+	}
+	return IsAlgIP(ip, includeV4)
+}
+
 func (t *dnsgateway) ptrLocked(maybeAlg netip.Addr, uid, fid, tid string, useptr bool) (domains []string) {
 	alivedoms := true
 	hasnatdoms := false
@@ -2389,10 +2399,14 @@ func (t *dnsgateway) ptrLocked(maybeAlg netip.Addr, uid, fid, tid string, useptr
 		}
 		hasdoms = len(domains) > 0
 	}
-	if log.Debug || (!isfakedns && !hasdoms) {
-		// fake dns is never alg'd; avoid error logs, if so.
-		loged4(fid, !hasdoms && !isfakedns)("alg: ptr: in nat? (natdoms? %t / doms? %t) for %v[%s@%s] (fid: %s) => in ptr? (useptr? %t / gotalive? %t)? (%v)",
-			hasnatdoms, hasdoms, unmapped, tid, uid, fid, useptr, hasdoms && alivedoms, domains)
+	isSynth := isSyntheticOrNat64(unmapped, t.mod.Load())
+	// Preserve E/W logging as a regression canary only when a NAT64 or
+	// ALG-synthesized IP misses both nat and ptr; ordinary direct/literal
+	// public IPs and fake DNS only log at D when debug logging is enabled.
+	isErr := !hasdoms && !isfakedns && isSynth
+	if log.Debug || isErr {
+		loged4(fid, isErr)("alg: ptr: in nat? (natdoms? %t / doms? %t / synth? %t) for %v[%s@%s] (fid: %s) => in ptr? (useptr? %t / gotalive? %t)? (%v)",
+			hasnatdoms, hasdoms, isSynth, unmapped, tid, uid, fid, useptr, hasdoms && alivedoms, domains)
 	}
 	return copyUniq(domains)
 }

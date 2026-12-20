@@ -582,3 +582,39 @@ func TestPtrLockedNat64Fallback(t *testing.T) {
 		assertDomains(t, got)
 	})
 }
+
+func TestIsSyntheticOrNat64(t *testing.T) {
+	cases := []struct {
+		name      string
+		ip        string
+		includeV4 bool
+		want      bool
+	}{
+		{"wkp_nat64", "64:ff9b::4a7d:25", false, true},
+		{"local464", "64:ff9b:1:fffe::4a7d:25", false, true},
+		{"alg_v6", "64:ff9b:1:da19:100::1", false, true},
+		{"alg_v4_mod_on", "100.64.0.2", true, true},
+		{"cgnat_v4_mod_off", "100.64.0.2", false, false},
+		{"unspec_nat64", "64:ff9b::", true, false},
+		{"public_v6", "2001:4860:4860::8888", true, false},
+		{"public_v4", "8.8.8.8", true, false},
+		{"public_v4_mapped_v6", "::ffff:8.8.8.8", true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSyntheticOrNat64(mustAddr(tc.ip), tc.includeV4); got != tc.want {
+				t.Errorf("isSyntheticOrNat64(%s, %t) = %t, want %t", tc.ip, tc.includeV4, got, tc.want)
+			}
+		})
+	}
+
+	// Verify literal public IP miss returns empty domains cleanly.
+	g := NewDNSGateway(context.Background(), nil, &mockRdnsForAlg{}, nil)
+	g.RLock()
+	got := g.ptrLocked(mustAddr("2001:4860:4860::8888"), "10208", "f1", "t1", true)
+	g.RUnlock()
+	if len(got) != 0 {
+		t.Fatalf("expected no domains for unmapped literal public IP, got %v", got)
+	}
+}
