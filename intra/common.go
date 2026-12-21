@@ -9,7 +9,6 @@ package intra
 import (
 	"context"
 	"fmt"
-	"math/rand"
 	"net"
 	"net/netip"
 	"strconv"
@@ -88,8 +87,8 @@ type baseHandler struct {
 	smmch    chan *FlowSummary
 	listener FlowListener // listener for socket summaries
 
-	conntracker core.ConnMapper              // connid -> [local,remote]
-	fwtracker   *core.ExpMap[string, string] // uid+dst(domainOrIP) -> blockSecs
+	conntracker core.ConnMapper // connid -> [local,remote]
+	fg          *floodGate      // bounded gate for repeated blocked flows
 
 	ltmu        sync.RWMutex
 	looptracker map[string]uint64 // dst -> count
@@ -111,7 +110,7 @@ func newBaseHandler(pctx context.Context, proto string, r dnsx.Resolver, px ipn.
 		prox:        px,
 		smmch:       make(chan *FlowSummary, smmchSize),
 		listener:    l,
-		fwtracker:   core.NewExpiringMap[string, string](pctx, proto+".fwtrack"),
+		fg:          newFloodGate(defaultFloodGateConfig()),
 		conntracker: core.NewConnMap(proto + ".conntrack"),
 		looptracker: make(map[string]uint64),
 	}
@@ -367,6 +366,27 @@ func (h *baseHandler) queueSummary(s *FlowSummary) {
 	}
 }
 
+// queueCoalescedSummary queues a summary for suppressed blocked flows; nil-safe.
+func (h *baseHandler) queueCoalescedSummary(c *coalescedSummary) {
+	if h == nil || c == nil {
+		return
+	}
+	var dur int64
+	if !c.FirstBlocked.IsZero() && c.LastBlocked.After(c.FirstBlocked) {
+		dur = c.LastBlocked.Sub(c.FirstBlocked).Milliseconds()
+	}
+	h.queueSummary(&FlowSummary{
+		Proto:    c.Proto,
+		ID:       c.ID,
+		PID:      ipn.Block,
+		UID:      c.UID,
+		Source:   c.Source,
+		Target:   c.Target,
+		Duration: dur,
+		Msg:      formatCoalescedMsg(c.Err, c.Suppressed),
+	})
+}
+
 // must be called from a goroutine; loops reading from ch until done is closed.
 func (h *baseHandler) processSummaries() {
 	defer core.Recover(core.DontExit, "c.sendSummary")
@@ -427,27 +447,6 @@ func (h *baseHandler) flowID(uid string, aux ...string) (fid string) {
 	} // or: uid may be unknown
 	aux = append(aux, uid)
 	return strings.Join(aux, "/")
-}
-
-func (h *baseHandler) stall(flowid string) (secs uint32) {
-	if n := h.fwtracker.Get(flowid); n <= 0 {
-		secs = 0 // no stall
-	} else if n > 30 {
-		secs = 30 // max up to 30s
-	} else if n < 5 {
-		secs = (rand.Uint32() % 5) + 1 // up to 5s
-	} else {
-		secs = n
-	}
-	// track uid->target for n secs, or 30s if n is 0
-	life30s := ((29 + secs) % 30) + 1
-	newlife := time.Duration(life30s) * time.Second
-	h.fwtracker.Set(flowid, newlife)
-	if secs > 0 {
-		w := time.Duration(secs) * time.Second
-		time.Sleep(w)
-	}
-	return
 }
 
 func (h *baseHandler) loopAssoc(smm *FlowSummary) (y bool) {
@@ -541,6 +540,12 @@ func (h *baseHandler) dnsOverride(conn net.Conn, uid string, smm *FlowSummary) b
 func (h *baseHandler) End() {
 	h.once.Do(func() {
 		h.CloseConns(nil)
+		// Flush and reset pending flood summaries before marking HDLEND and
+		// closing smmch so queued summaries cannot race a closed channel.
+		flushed := h.fg.reset()
+		for i := range flushed {
+			h.queueCoalescedSummary(&flushed[i])
+		}
 		h.status.Store(HDLEND)
 		close(h.smmch) // close listener chan
 		log.I("com: %s: handler end %x %x", h.proto, h.ctx, h.smmch)
@@ -557,6 +562,10 @@ func (h *baseHandler) Reset() {
 	// from the previous stack need not carry over. Unlike End(),
 	// Reset is not terminal: smmch stays open.
 	h.CloseConns(nil) // close all conns tracked from the old stack
+	flushed := h.fg.reset()
+	for i := range flushed {
+		h.queueCoalescedSummary(&flushed[i])
+	}
 	h.ltmu.Lock()
 	clear(h.looptracker) // reset loop-detection counts
 	h.ltmu.Unlock()

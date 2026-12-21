@@ -380,6 +380,17 @@ func (g *GTCPConn) Abort() {
 	go core.Close(g.conn())
 }
 
+// Drop silently discards an unestablished forwarder request without sending a
+// RST segment, stopping the watchdog timer and freeing its in-flight slot.
+// If the connection is already established, it falls back to Abort.
+func (g *GTCPConn) Drop() {
+	if !g.ok() {
+		g.complete(false)
+		return
+	}
+	g.Abort()
+}
+
 func (g *GTCPConn) Close() error {
 	g.Abort()
 	return nil // g.conn.Close always returns nil; see gonet.TCPConn.Close

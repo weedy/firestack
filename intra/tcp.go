@@ -100,6 +100,23 @@ var (
 
 var _ netstack.GTCPConnHandler = (*tcpHandler)(nil)
 
+type dropper interface {
+	Drop()
+}
+
+// silentDrop discards an unestablished connection without sending a RST when
+// supported by the underlying connection, falling back to clos otherwise.
+func silentDrop(c core.MinConn) {
+	if core.IsNil(c) {
+		return
+	}
+	if d, ok := c.(dropper); ok {
+		d.Drop()
+		return
+	}
+	clos(c)
+}
+
 // NewTCPHandler returns a TCP forwarder with Intra-style behavior.
 // Connections to `fakedns` are redirected to DOH.
 // All other traffic is forwarded using `dialer`.
@@ -155,15 +172,26 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 		} else {
 			err = core.JoinErr(errTcpFirewalled, err)
 		}
-		core.Go("tcp.stall."+fid, func() {
-			defer clos(gconn)
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds; err %v",
-				cid, src, dst, domains, realips, uid, secs, err)
-		})
+		// Record block synchronously: fast-fail RST while below threshold,
+		// stateless silent drop once the flood gate trips (zero goroutines).
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, dst, cid, err)
+		if action == floodDrop {
+			silentDrop(gconn)
+			h.queueCoalescedSummary(flushed)
+			if log.Debug {
+				log.D4(fid, "tcp: error: %s dropped from %s => %s (dom: %s / real: %s) for %s; err %v",
+					cid, src, dst, domains, realips, uid, err)
+			}
+		} else {
+			clos(gconn)
+			h.queueSummary(smm.done(err))
+			h.queueCoalescedSummary(flushed)
+			log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; err %v",
+				cid, src, dst, domains, realips, uid, err)
+		}
 		return
 	}
+	h.fg.clearAllowed(uid, h.proto, src, dst)
 
 	h.queueSummary(smm.done(err))
 }
@@ -260,6 +288,14 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		return deny
 	}
 
+	if drop, flushed := h.fg.checkIngress(h.proto, src, target); drop {
+		silentDrop(gconn)
+		h.queueCoalescedSummary(flushed)
+		return deny
+	} else if flushed != nil {
+		h.queueCoalescedSummary(flushed)
+	}
+
 	// flow/dns-override are nat-aware, as in, they can deal with
 	// nat-ed ips just fine, and so, use target as-is instead of ipx4
 	res, undidAlg, realips, domains := h.onFlow(src, target)
@@ -271,7 +307,7 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	// TODO: use res.IP only if set
 	filtered, excluded, fallingback := h.filterFamilyForDialingWithFailSafe(realips)
 	actualTargets := makeIPPorts(h.resolver, filtered, target, !undidAlg && !targetIsLocalNat64, 0)
-	cid, uid, fid, pids := h.judge(res, domains, target.String())
+	cid, uid, _, pids := h.judge(res, domains, target.String())
 
 	if len(actualTargets) <= 0 { // unlikely
 		actualTargets = []netip.AddrPort{target}
@@ -294,15 +330,26 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		} else {
 			err = errTcpFirewalled
 		}
-		core.Go("tcp.stall."+fid, func() {
-			defer clos(gconn)
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds",
-				cid, src, target, domains, realips, uid, secs)
-		})
+		// Record block synchronously: fast-fail RST while below threshold,
+		// stateless silent drop once the flood gate trips (zero goroutines).
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, target, cid, err)
+		if action == floodDrop {
+			silentDrop(gconn)
+			h.queueCoalescedSummary(flushed)
+			if log.Debug {
+				log.D4(cid, "tcp: %s dropped from %s => %s (dom: %s / real: %s) for %s",
+					cid, src, target, domains, realips, uid)
+			}
+		} else {
+			clos(gconn)
+			h.queueSummary(smm.done(err))
+			h.queueCoalescedSummary(flushed)
+			log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s",
+				cid, src, target, domains, realips, uid)
+		}
 		return deny
 	}
+	h.fg.clearAllowed(uid, h.proto, src, target)
 
 	is6 := target.Addr().Is6() || src.Addr().Is6()
 	happyeyeballs := settings.HappyEyeballs.Load()
