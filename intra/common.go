@@ -805,7 +805,7 @@ func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, mayb
 // de-NATted (must never be dialed raw), or (ip, false) if it is not a Local464 address.
 func undoLocal464(r dnsx.Resolver, ip netip.Addr) (netip.Addr, bool) {
 	ip = ip.Unmap()
-	if r == nil || !ip.Is6() || !r.IsNat64(dnsx.Local464Resolver, ip) {
+	if core.IsNil(r) || !ip.Is6() || !r.IsNat64(dnsx.Local464Resolver, ip) {
 		return ip, false
 	}
 	v4 := r.X64(dnsx.Local464Resolver, ip).Unmap()
@@ -818,7 +818,7 @@ func undoLocal464(r dnsx.Resolver, ip netip.Addr) (netip.Addr, bool) {
 // x46System synthesizes an upstream NAT64 IPv6 address for ip4 via dnsx.System,
 // rejecting any tunnel-local Local464Resolver prefix (64:ff9b:1:fffe::/96).
 func x46System(r dnsx.Resolver, ip4 netip.Addr) netip.Addr {
-	if r == nil || !ipok(ip4) || !ip4.Is4() {
+	if core.IsNil(r) || !ipok(ip4) || !ip4.Is4() {
 		return netip.Addr{}
 	}
 	v6 := r.X46(dnsx.System, ip4).Unmap()
