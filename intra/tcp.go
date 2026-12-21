@@ -48,6 +48,14 @@ type tcpHandler struct {
 	nat *tcpNat
 }
 
+var _ netstack.GPreDropper = (*tcpHandler)(nil)
+
+// ShouldDrop implements netstack.GPreDropper so cached flood-gate denies are
+// dropped before eager endpoint setup when HappyEyeballs is false.
+func (h *tcpHandler) ShouldDrop(src, target netip.AddrPort) bool {
+	return h.shouldDropIngress(src, target)
+}
+
 // TODO: replace with ExpMap
 type tcpNat struct {
 	sync.Mutex
@@ -288,12 +296,9 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		return deny
 	}
 
-	if drop, flushed := h.fg.checkIngress(h.proto, src, target); drop {
+	if h.shouldDropIngress(src, target) {
 		silentDrop(gconn)
-		h.queueCoalescedSummary(flushed)
 		return deny
-	} else if flushed != nil {
-		h.queueCoalescedSummary(flushed)
 	}
 
 	// flow/dns-override are nat-aware, as in, they can deal with
@@ -349,7 +354,9 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		}
 		return deny
 	}
-	h.fg.clearAllowed(uid, h.proto, src, target)
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, target); flushed != nil {
+		h.queueCoalescedSummary(flushed)
+	}
 
 	is6 := target.Addr().Is6() || src.Addr().Is6()
 	happyeyeballs := settings.HappyEyeballs.Load()

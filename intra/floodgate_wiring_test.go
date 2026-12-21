@@ -314,9 +314,8 @@ func TestTCPPreOnFlowIngressBlackhole(t *testing.T) {
 	}
 
 	wantCalls := int32(defaultFloodTripThreshold + 1)
-	if got := l.preflowCalls.Load(); got != wantCalls {
-		t.Fatalf("Preflow calls=%d, want %d", got, wantCalls)
-	}
+	// In BlockModeFilter, UID is verified via Preflow before dropping so another
+	// UID sharing the same src IP is never dropped; Flow() must still be skipped.
 	if got := l.flowCalls.Load(); got != wantCalls {
 		t.Fatalf("Flow calls=%d, want %d", got, wantCalls)
 	}
@@ -330,9 +329,6 @@ func TestTCPPreOnFlowIngressBlackhole(t *testing.T) {
 	// After the fixed 5s ingressTTL expires, the next SYN re-validates through onFlow().
 	now = now.Add(defaultFloodIngressTTL)
 	h.Proxy(&netstack.GTCPConn{}, netip.AddrPortFrom(srcIP, 40031), dst)
-	if got := l.preflowCalls.Load(); got != wantCalls+1 {
-		t.Fatalf("after ingressTTL: Preflow calls=%d, want %d", got, wantCalls+1)
-	}
 	if got := l.flowCalls.Load(); got != wantCalls+1 {
 		t.Fatalf("after ingressTTL: Flow calls=%d, want %d", got, wantCalls+1)
 	}
@@ -507,4 +503,143 @@ func TestFloodGateClearAllowedRecovery(t *testing.T) {
 			t.Fatalf("expected fresh fast-fail UDP summary after recovery, got %+v", smms)
 		}
 	})
+}
+
+func TestCrossUIDPreOnFlowIsolation(t *testing.T) {
+	useFilterBlockMode(t)
+
+	now := time.Unix(1700004000, 0)
+	fg := newFloodGate(floodGateConfig{
+		tripThreshold:   2,
+		window:          8 * time.Second,
+		gateTTL:         30 * time.Second,
+		ingressTTL:      5 * time.Second,
+		summaryInterval: 15 * time.Second,
+		now:             func() time.Time { return now },
+	})
+	l := newRecordingListener("10001", ipn.Block)
+	src := netip.MustParseAddrPort("10.111.222.1:43000")
+	dst := netip.MustParseAddrPort("198.51.100.60:443")
+
+	t.Run("tcp", func(t *testing.T) {
+		h := newTestTCPHandler(t, l, fg)
+		for i := 0; i < 3; i++ {
+			if open := h.Proxy(&netstack.GTCPConn{}, src, dst); open {
+				t.Fatalf("uid A hit %d: expected deny", i+1)
+			}
+		}
+		if !h.ShouldDrop(src, dst) {
+			t.Fatal("expected ShouldDrop=true for tripped uid A")
+		}
+
+		// UID B shares the exact same src IP + dst and has never called clearAllowed.
+		// It must NOT be dropped by UID A's cached deny.
+		lB := newRecordingListener("10002", ipn.Exit)
+		h.listener = lB
+		if h.ShouldDrop(src, dst) {
+			t.Fatal("expected ShouldDrop=false for distinct uid B sharing src IP + dst")
+		}
+		h.Proxy(&netstack.GTCPConn{}, netip.MustParseAddrPort("10.111.222.1:43001"), dst)
+		if lB.flowCalls.Load() != 1 {
+			t.Fatalf("expected uid B to reach Flow(), got %d calls", lB.flowCalls.Load())
+		}
+	})
+
+	t.Run("udp", func(t *testing.T) {
+		lA := newRecordingListener("10001", ipn.Block)
+		h := newTestUDPHandler(t, lA, newFloodGate(floodGateConfig{
+			tripThreshold:   2,
+			window:          8 * time.Second,
+			gateTTL:         30 * time.Second,
+			ingressTTL:      5 * time.Second,
+			summaryInterval: 15 * time.Second,
+			now:             func() time.Time { return now },
+		}))
+		for i := 0; i < 3; i++ {
+			_, _, _ = h.Connect(nil, src, dst, nil)
+		}
+		lB := newRecordingListener("10002", ipn.Exit)
+		h.listener = lB
+		if h.shouldDropIngress(src, dst) {
+			t.Fatal("expected shouldDropIngress=false for distinct uid B sharing src IP + dst")
+		}
+		_, _, _ = h.Connect(nil, netip.MustParseAddrPort("10.111.222.1:43002"), dst, nil)
+		if lB.flowCalls.Load() != 1 {
+			t.Fatalf("expected uid B UDP Connect to reach Flow(), got %d calls", lB.flowCalls.Load())
+		}
+	})
+}
+
+func TestTCPHappyEyeballsFalsePreDrop(t *testing.T) {
+	useFilterBlockMode(t)
+	prevHE := settings.HappyEyeballs.Swap(false)
+	t.Cleanup(func() {
+		settings.HappyEyeballs.Store(prevHE)
+	})
+
+	now := time.Unix(1700005000, 0)
+	fg := newFloodGate(floodGateConfig{
+		tripThreshold:   2,
+		window:          8 * time.Second,
+		gateTTL:         30 * time.Second,
+		ingressTTL:      5 * time.Second,
+		summaryInterval: 15 * time.Second,
+		now:             func() time.Time { return now },
+	})
+	l := newRecordingListener("10099", ipn.Block)
+	h := newTestTCPHandler(t, l, fg)
+
+	var pd netstack.GPreDropper = h
+	src := netip.MustParseAddrPort("10.111.222.1:44000")
+	dst := netip.MustParseAddrPort("198.51.100.70:443")
+
+	for i := 0; i < 3; i++ {
+		h.Proxy(&netstack.GTCPConn{}, src, dst)
+	}
+	if !pd.ShouldDrop(src, dst) {
+		t.Fatal("expected GPreDropper.ShouldDrop=true with HappyEyeballs=false")
+	}
+}
+
+func TestEndFlushAfterContextCancel(t *testing.T) {
+	useFilterBlockMode(t)
+
+	now := time.Unix(1700006000, 0)
+	fg := newFloodGate(floodGateConfig{
+		tripThreshold:   2,
+		window:          8 * time.Second,
+		gateTTL:         30 * time.Second,
+		ingressTTL:      5 * time.Second,
+		summaryInterval: 15 * time.Second,
+		now:             func() time.Time { return now },
+	})
+	l := newRecordingListener("10111", ipn.Block)
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &tcpHandler{
+		baseHandler: newBaseHandler(ctx, dnsx.NetTypeTCP, &stubResolver{}, &stubProxyProvider{err: errors.New("no route")}, l),
+		nat:         newTCPNat(),
+	}
+	h.fg = fg
+	go h.processSummaries()
+
+	src := netip.MustParseAddrPort("10.111.222.1:45000")
+	dst := netip.MustParseAddrPort("198.51.100.80:443")
+
+	// Trip gate (3 blocks: 2 fast-fail summaries + 1 pending suppressed drop).
+	for i := 0; i < 3; i++ {
+		h.Proxy(&netstack.GTCPConn{}, src, dst)
+	}
+	l.waitSummaries(t, 2)
+	l.clearSummaries()
+
+	// Cancel ctx first (simulating context.AfterFunc shutdown where ctx is already
+	// canceled and processSummaries() may have exited), then invoke End().
+	cancel()
+	time.Sleep(25 * time.Millisecond)
+	h.End()
+
+	smms := l.waitSummaries(t, 1)
+	if len(smms) != 1 || !strings.Contains(smms[0].Msg, "suppressed 1 repeats") {
+		t.Fatalf("expected terminal coalesced summary after ctx cancel, got %+v", smms)
+	}
 }

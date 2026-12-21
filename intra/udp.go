@@ -172,7 +172,9 @@ func (h *udpHandler) Error(gconn *netstack.GUDPConn, src, target netip.AddrPort,
 		}
 		return
 	}
-	h.fg.clearAllowed(uid, h.proto, src, target)
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, target); flushed != nil {
+		h.queueCoalescedSummary(flushed)
+	}
 
 	clos(gconn)
 	h.queueSummary(smm.done(err))
@@ -218,13 +220,11 @@ func (h *udpHandler) proxy(gconn *netstack.GUDPConn, src, dst netip.AddrPort, dm
 // Connect connects the proxy server; thread-safe.
 func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPort, dmx netstack.DemuxerFn) (pc net.Conn, smm *FlowSummary, err error) {
 	// Fast-path ingress drop before onFlow(), Establish(), or mux.associate()
-	// when this (proto, src, target) tuple is cached under an active flood gate.
-	if drop, flushed := h.fg.checkIngress(h.proto, src, target); drop {
+	// when this (proto, src, target) tuple is cached under an active flood gate
+	// for the same owning UID.
+	if h.shouldDropIngress(src, target) {
 		clos(gconn)
-		h.queueCoalescedSummary(flushed)
 		return nil, nil, nil
-	} else if flushed != nil {
-		h.queueCoalescedSummary(flushed)
 	}
 
 	mux := dmx != nil // also disabled for loopback mode, for now
@@ -291,7 +291,9 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		}
 		return nil, nil, nil // disconnect override, no dst or duplicate summary
 	}
-	h.fg.clearAllowed(uid, h.proto, src, target)
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, target); flushed != nil {
+		h.queueCoalescedSummary(flushed)
+	}
 
 	// connect gconn right away, since we assume a duplex-stream from here on
 	if err = gconn.Establish(); err != nil {

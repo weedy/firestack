@@ -366,16 +366,15 @@ func (h *baseHandler) queueSummary(s *FlowSummary) {
 	}
 }
 
-// queueCoalescedSummary queues a summary for suppressed blocked flows; nil-safe.
-func (h *baseHandler) queueCoalescedSummary(c *coalescedSummary) {
-	if h == nil || c == nil {
-		return
+func (h *baseHandler) coalescedToFlowSummary(c *coalescedSummary) *FlowSummary {
+	if c == nil {
+		return nil
 	}
 	var dur int64
 	if !c.FirstBlocked.IsZero() && c.LastBlocked.After(c.FirstBlocked) {
 		dur = c.LastBlocked.Sub(c.FirstBlocked).Milliseconds()
 	}
-	h.queueSummary(&FlowSummary{
+	return &FlowSummary{
 		Proto:    c.Proto,
 		ID:       c.ID,
 		PID:      ipn.Block,
@@ -384,7 +383,87 @@ func (h *baseHandler) queueCoalescedSummary(c *coalescedSummary) {
 		Target:   c.Target,
 		Duration: dur,
 		Msg:      formatCoalescedMsg(c.Err, c.Suppressed),
-	})
+	}
+}
+
+// queueCoalescedSummary queues a summary for suppressed blocked flows; nil-safe.
+func (h *baseHandler) queueCoalescedSummary(c *coalescedSummary) {
+	if h == nil || c == nil {
+		return
+	}
+	h.queueSummary(h.coalescedToFlowSummary(c))
+}
+
+// sendCoalescedSummary delivers a terminal coalesced summary directly to the
+// listener without going through the canceled-context summary queue.
+func (h *baseHandler) sendCoalescedSummary(c *coalescedSummary) {
+	if h == nil || c == nil || core.IsNil(h.listener) {
+		return
+	}
+	h.sendSummary(h.coalescedToFlowSummary(c), immediate)
+}
+
+// shouldDropIngress checks whether (h.proto, src, target) matches a cached
+// flood-gate ingress deny. Outside BlockModeSink it verifies the owning UID
+// before dropping so one UID's deny never blackholes another UID sharing src IP.
+func (h *baseHandler) shouldDropIngress(src, target netip.AddrPort) bool {
+	if h == nil || h.fg == nil || !src.IsValid() || !target.IsValid() {
+		return false
+	}
+	ownerUID, ok := h.fg.peekIngress(h.proto, src, target)
+	if !ok {
+		return false
+	}
+
+	blockmode := settings.BlockMode.Load()
+	switch blockmode {
+	case settings.BlockModeNone:
+		return false
+	case settings.BlockModeSink:
+		drop, flushed := h.fg.checkIngress(h.proto, src, target)
+		if flushed != nil {
+			h.queueCoalescedSummary(flushed)
+		}
+		return drop
+	case settings.BlockModeFilterProc:
+		procEntry := netstat.FindProcNetEntry(h.proto, src, target)
+		if procEntry == nil {
+			return false
+		}
+		uid := strconv.Itoa(procEntry.UserID)
+		if uid != ownerUID {
+			return false
+		}
+		drop, flushed := h.fg.checkIngressForUID(uid, h.proto, src, target)
+		if flushed != nil {
+			h.queueCoalescedSummary(flushed)
+		}
+		return drop
+	default: // BlockModeFilter
+		if core.IsNil(h.listener) {
+			return false
+		}
+		network := h.proto
+		if network == "icmp" && target.Addr().Is6() {
+			network = "icmp6"
+		}
+		proto := ntoa(network)
+		cid := core.Rand64()
+		pre, ok := core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
+			return h.listener.Preflow(proto, int32(UNKNOWN_UID), cid, src.String(), target.String()), nil
+		}, onPreFlowTimeout)
+		if !ok || pre == nil || len(pre.UID) == 0 {
+			return false
+		}
+		if pre.UID != ownerUID {
+			return false
+		}
+		drop, flushed := h.fg.checkIngressForUID(pre.UID, h.proto, src, target)
+		if flushed != nil {
+			h.queueCoalescedSummary(flushed)
+		}
+		return drop
+	}
 }
 
 // must be called from a goroutine; loops reading from ch until done is closed.
@@ -540,11 +619,12 @@ func (h *baseHandler) dnsOverride(conn net.Conn, uid string, smm *FlowSummary) b
 func (h *baseHandler) End() {
 	h.once.Do(func() {
 		h.CloseConns(nil)
-		// Flush and reset pending flood summaries before marking HDLEND and
-		// closing smmch so queued summaries cannot race a closed channel.
+		// Deliver terminal flood summaries directly rather than via queueSummary,
+		// because context.AfterFunc invokes End() after h.ctx is already canceled
+		// and processSummaries() may have already exited.
 		flushed := h.fg.reset()
 		for i := range flushed {
-			h.queueCoalescedSummary(&flushed[i])
+			h.sendCoalescedSummary(&flushed[i])
 		}
 		h.status.Store(HDLEND)
 		close(h.smmch) // close listener chan
