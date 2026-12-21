@@ -449,7 +449,10 @@ func TestFloodGateClearAllowedRecovery(t *testing.T) {
 		}
 
 		// Switching back to block starts fresh at hit #1 (floodPass).
-		l.waitSummaries(t, 3)
+		// Wait for all 4 summaries before clearing: 2 fast-fail blocks,
+		// 1 coalesced flush from clearAllowed, and 1 "no route" dial error
+		// emitted asynchronously by the allowed Proxy() call.
+		l.waitSummaries(t, 4)
 		l.clearSummaries()
 		l.setPID(ipn.Block)
 		h.Proxy(&netstack.GTCPConn{}, src, dst)
@@ -563,6 +566,9 @@ func TestCrossUIDPreOnFlowIsolation(t *testing.T) {
 		if h.shouldDropIngress(src, dst) {
 			t.Fatal("expected shouldDropIngress=false for distinct uid B sharing src IP + dst")
 		}
+		// Stop Connect after onFlow/judge so an allowed (ipn.Exit) flow
+		// returns before calling gconn.Establish() on the nil test conn.
+		h.status.Store(HDLEND)
 		_, _, _ = h.Connect(nil, netip.MustParseAddrPort("10.111.222.1:43002"), dst, nil)
 		if lB.flowCalls.Load() != 1 {
 			t.Fatalf("expected uid B UDP Connect to reach Flow(), got %d calls", lB.flowCalls.Load())
