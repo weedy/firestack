@@ -435,6 +435,9 @@ func TestFloodGateCoalescedSummaryAccuracy(t *testing.T) {
 			t.Fatalf("drop %d: got %v, want floodDrop", i, act)
 		}
 		if sum != nil {
+			if sum.Source != src.Addr().String() || sum.Target != dst.Addr().String() {
+				t.Fatalf("summary endpoints=(%q,%q), want bare IPs (%q,%q)", sum.Source, sum.Target, src.Addr().String(), dst.Addr().String())
+			}
 			accounted += sum.Suppressed
 			if msg := formatCoalescedMsg(sum.Err, sum.Suppressed); msg == "" {
 				t.Fatal("formatCoalescedMsg returned empty string")

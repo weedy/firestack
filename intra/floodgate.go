@@ -616,10 +616,10 @@ func (g *floodGate) buildAndClearSummary(e *floodEntry, now time.Time) *coalesce
 func (g *floodGate) snapshotAndClearSummary(e *floodEntry, now time.Time) coalescedSummary {
 	var srcStr, dstStr string
 	if e.lastSrc.IsValid() {
-		srcStr = e.lastSrc.String()
+		srcStr = e.lastSrc.Addr().String()
 	}
 	if e.key.dst.IsValid() {
-		dstStr = e.key.dst.String()
+		dstStr = e.key.dst.Addr().String()
 	}
 	s := coalescedSummary{
 		ID:           e.lastCID,
