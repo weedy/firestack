@@ -144,6 +144,9 @@ func (h *udpHandler) Error(gconn *netstack.GUDPConn, src, target netip.AddrPort,
 		return
 	}
 	res, undidAlg, realips, domains := h.onFlow(src, target)
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origTarget).
+	origTarget := target
 	h.maybeReplaceDest(res, &target)
 	cid, uid, _, pids := h.judge(res)
 	smm := udpSummary(cid, uid, src.Addr(), target.Addr())
@@ -157,7 +160,7 @@ func (h *udpHandler) Error(gconn *netstack.GUDPConn, src, target netip.AddrPort,
 		}
 		// Close immediately and record block synchronously (zero stall goroutines).
 		clos(gconn)
-		action, flushed := h.fg.recordBlock(uid, h.proto, src, target, cid, err)
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origTarget, cid, err)
 		if action == floodDrop {
 			h.queueCoalescedSummary(flushed)
 			if log.Debug {
@@ -172,7 +175,7 @@ func (h *udpHandler) Error(gconn *netstack.GUDPConn, src, target netip.AddrPort,
 		}
 		return
 	}
-	if flushed := h.fg.clearAllowed(uid, h.proto, src, target); flushed != nil {
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origTarget); flushed != nil {
 		h.queueCoalescedSummary(flushed)
 	}
 
@@ -232,6 +235,9 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	// flow is alg/nat-aware, do not change target or any addrs
 	res, undidAlg, realips, domains := h.onFlow(src, target)
 
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origTarget).
+	origTarget := target
 	h.maybeReplaceDest(res, &target)
 
 	// when target is local nat64 ip6 address, it cannot be really dialed in to
@@ -276,7 +282,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		// Close immediately and record block synchronously (zero stall goroutines).
 		// Return nil smm so proxy() does not emit a duplicate summary.
 		clos(gconn)
-		action, flushed := h.fg.recordBlock(uid, h.proto, src, target, cid, err)
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origTarget, cid, err)
 		if action == floodDrop {
 			h.queueCoalescedSummary(flushed)
 			if log.Debug {
@@ -291,7 +297,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		}
 		return nil, nil, nil // disconnect override, no dst or duplicate summary
 	}
-	if flushed := h.fg.clearAllowed(uid, h.proto, src, target); flushed != nil {
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origTarget); flushed != nil {
 		h.queueCoalescedSummary(flushed)
 	}
 

@@ -23,7 +23,12 @@ const (
 	defaultFloodMaxEntries      = 2048
 	defaultFloodMaxIngress      = 4096
 	unknownFloodUID             = "unknown"
+	unknownFloodSentinelUID     = "-1"
 )
+
+func isUnknownFloodUID(uid string) bool {
+	return uid == "" || uid == unknownFloodUID || uid == unknownFloodSentinelUID
+}
 
 // floodAction reports whether a blocked flow attempt should pass through normal
 // reporting/teardown or be dropped silently by an active flood gate.
@@ -573,6 +578,11 @@ func (g *floodGate) upsertIngressLocked(
 	owner *floodEntry,
 	now time.Time,
 ) {
+	// Never cache port-agnostic ingress entries for unattributed UIDs ("", "unknown", "-1");
+	// otherwise two unrelated unattributed flows sharing src IP + dst would cross-drop.
+	if owner == nil || isUnknownFloodUID(owner.key.uid) {
+		return
+	}
 	ik := ingressKey{proto: proto, srcAddr: src.Addr(), dst: dst}
 	nowNano := now.UnixNano()
 	if g.isIngressDisabledLocked(nowNano) || g.isContestedLocked(ik, nowNano) {

@@ -167,6 +167,9 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 	}
 	res, undidAlg, realips, domains := h.onFlow(src, dst)
 
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origDst).
+	origDst := dst
 	h.maybeReplaceDest(res, &dst)
 
 	cid, uid, fid, pids := h.judge(res)
@@ -182,7 +185,7 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 		}
 		// Record block synchronously: fast-fail RST while below threshold,
 		// stateless silent drop once the flood gate trips (zero goroutines).
-		action, flushed := h.fg.recordBlock(uid, h.proto, src, dst, cid, err)
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origDst, cid, err)
 		if action == floodDrop {
 			silentDrop(gconn)
 			h.queueCoalescedSummary(flushed)
@@ -199,7 +202,9 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 		}
 		return
 	}
-	h.fg.clearAllowed(uid, h.proto, src, dst)
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origDst); flushed != nil {
+		h.queueCoalescedSummary(flushed)
+	}
 
 	h.queueSummary(smm.done(err))
 }
@@ -305,6 +310,9 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	// nat-ed ips just fine, and so, use target as-is instead of ipx4
 	res, undidAlg, realips, domains := h.onFlow(src, target)
 
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origTarget).
+	origTarget := target
 	h.maybeReplaceDest(res, &target)
 	// ref udp.go:Connect fn
 	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
@@ -337,7 +345,7 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		}
 		// Record block synchronously: fast-fail RST while below threshold,
 		// stateless silent drop once the flood gate trips (zero goroutines).
-		action, flushed := h.fg.recordBlock(uid, h.proto, src, target, cid, err)
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origTarget, cid, err)
 		if action == floodDrop {
 			silentDrop(gconn)
 			h.queueCoalescedSummary(flushed)
@@ -354,7 +362,7 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		}
 		return deny
 	}
-	if flushed := h.fg.clearAllowed(uid, h.proto, src, target); flushed != nil {
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origTarget); flushed != nil {
 		h.queueCoalescedSummary(flushed)
 	}
 

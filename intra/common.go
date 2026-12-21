@@ -396,8 +396,10 @@ func (h *baseHandler) queueCoalescedSummary(c *coalescedSummary) {
 
 // sendCoalescedSummary delivers a terminal coalesced summary directly to the
 // listener without going through the canceled-context summary queue.
+// Entries with empty ID (e.g. BlockModeSink / onFlow timeout) are skipped to
+// match processSummaries().
 func (h *baseHandler) sendCoalescedSummary(c *coalescedSummary) {
-	if h == nil || c == nil || core.IsNil(h.listener) {
+	if h == nil || c == nil || len(c.ID) == 0 || core.IsNil(h.listener) {
 		return
 	}
 	h.sendSummary(h.coalescedToFlowSummary(c), immediate)
@@ -426,12 +428,15 @@ func (h *baseHandler) shouldDropIngress(src, target netip.AddrPort) bool {
 		}
 		return drop
 	case settings.BlockModeFilterProc:
+		if isUnknownFloodUID(ownerUID) {
+			return false
+		}
 		procEntry := netstat.FindProcNetEntry(h.proto, src, target)
-		if procEntry == nil {
+		if procEntry == nil || procEntry.UserID < 0 {
 			return false
 		}
 		uid := strconv.Itoa(procEntry.UserID)
-		if uid != ownerUID {
+		if isUnknownFloodUID(uid) || uid != ownerUID {
 			return false
 		}
 		drop, flushed := h.fg.checkIngressForUID(uid, h.proto, src, target)
@@ -440,7 +445,7 @@ func (h *baseHandler) shouldDropIngress(src, target netip.AddrPort) bool {
 		}
 		return drop
 	default: // BlockModeFilter
-		if core.IsNil(h.listener) {
+		if isUnknownFloodUID(ownerUID) || core.IsNil(h.listener) {
 			return false
 		}
 		network := h.proto
@@ -452,7 +457,7 @@ func (h *baseHandler) shouldDropIngress(src, target netip.AddrPort) bool {
 		pre, ok := core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
 			return h.listener.Preflow(proto, int32(UNKNOWN_UID), cid, src.String(), target.String()), nil
 		}, onPreFlowTimeout)
-		if !ok || pre == nil || len(pre.UID) == 0 {
+		if !ok || pre == nil || isUnknownFloodUID(pre.UID) {
 			return false
 		}
 		if pre.UID != ownerUID {

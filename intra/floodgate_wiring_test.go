@@ -643,3 +643,44 @@ func TestEndFlushAfterContextCancel(t *testing.T) {
 		t.Fatalf("expected terminal coalesced summary after ctx cancel, got %+v", smms)
 	}
 }
+
+func TestUnknownUIDNeverCrossDrops(t *testing.T) {
+	useFilterBlockMode(t)
+
+	now := time.Unix(1700007000, 0)
+	fg := newFloodGate(floodGateConfig{
+		tripThreshold:   2,
+		window:          8 * time.Second,
+		gateTTL:         30 * time.Second,
+		ingressTTL:      5 * time.Second,
+		summaryInterval: 15 * time.Second,
+		now:             func() time.Time { return now },
+	})
+	l := newRecordingListener(UNKNOWN_UID_STR, ipn.Block)
+	h := newTestTCPHandler(t, l, fg)
+	src := netip.MustParseAddrPort("10.111.222.1:46000")
+	dst := netip.MustParseAddrPort("198.51.100.90:443")
+
+	for i := 0; i < 3; i++ {
+		if open := h.Proxy(&netstack.GTCPConn{}, src, dst); open {
+			t.Fatalf("unknown UID hit %d: expected deny", i+1)
+		}
+	}
+	// Primary entry trips, but port-agnostic ingress cache must remain empty for "-1".
+	if entries, ingress := fg.stats(); entries != 1 || ingress != 0 {
+		t.Fatalf("expected stats (1,0) for unknown UID, got (%d,%d)", entries, ingress)
+	}
+	// Another flow attributed to "-1" must never be dropped at pre-onFlow ingress.
+	if h.ShouldDrop(netip.MustParseAddrPort("10.111.222.1:46001"), dst) {
+		t.Fatal("expected ShouldDrop=false for unattributed UID -1")
+	}
+	// Verify empty and unknown sentinel UIDs are also never cached at ingress.
+	for _, sentinel := range []string{"", unknownFloodUID} {
+		for i := 0; i < 3; i++ {
+			fg.recordBlock(sentinel, "tcp", src, dst, "cid-s", errTestBlocked)
+		}
+	}
+	if _, ingress := fg.stats(); ingress != 0 {
+		t.Fatalf("expected ingress=0 for sentinel UIDs, got %d", ingress)
+	}
+}
