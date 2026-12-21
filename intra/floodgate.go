@@ -63,7 +63,7 @@ type floodGateConfig struct {
 	// tripThreshold is the number of blocked hits allowed within window before
 	// tripping the gate; hit tripThreshold+1 transitions to floodDrop.
 	tripThreshold int
-	// window bounds the sliding-from-first-hit counting interval prior to tripping.
+	// window bounds the trailing sliding counting interval prior to tripping.
 	window time.Duration
 	// gateTTL is the rolling inactivity timeout for a tripped primary entry.
 	gateTTL time.Duration
@@ -159,11 +159,13 @@ type floodEntry struct {
 	prev *floodEntry
 	next *floodEntry
 
-	windowStart  time.Time
 	firstBlocked time.Time
 	lastBlocked  time.Time
 	lastSummary  time.Time
 
+	hitTimes   []time.Time
+	hitHead    int
+	hitCount   int
 	hits       int
 	suppressed uint64
 	generation uint64
@@ -258,14 +260,17 @@ func (g *floodGate) recordBlock(
 	if !ok {
 		e = &floodEntry{
 			key:          fk,
-			windowStart:  now,
 			firstBlocked: now,
 			lastBlocked:  now,
+			hitTimes:     make([]time.Time, g.cfg.tripThreshold),
+			hitHead:      0,
+			hitCount:     1,
 			hits:         1,
 			lastCID:      cid,
 			lastSrc:      src,
 			lastErr:      err,
 		}
+		e.hitTimes[0] = now
 		g.entries[fk] = e
 		g.pushEntryFront(e)
 		var flushed *coalescedSummary
@@ -283,11 +288,10 @@ func (g *floodGate) recordBlock(
 			flushed := g.buildAndClearSummary(e, now)
 			g.unmarkTrippedLocked(e)
 			e.generation++
-			e.windowStart = now
 			e.firstBlocked = now
 			e.lastBlocked = now
 			e.lastSummary = time.Time{}
-			e.hits = 1
+			e.resetHitsLocked(now, g.cfg.tripThreshold)
 			e.suppressed = 0
 			e.lastCID = cid
 			e.lastSrc = src
@@ -313,25 +317,18 @@ func (g *floodGate) recordBlock(
 		return floodDrop, nil
 	}
 
-	// Untripped entry: reset counting window if expired.
-	if now.Sub(e.windowStart) > g.cfg.window {
-		e.windowStart = now
-		e.firstBlocked = now
-		e.lastBlocked = now
-		e.hits = 1
-		e.lastCID = cid
-		e.lastSrc = src
-		e.lastErr = err
-		return floodPass, nil
-	}
-
-	e.hits++
+	// Untripped entry: evict timestamps outside the trailing sliding window.
+	e.pruneHitsLocked(now, g.cfg.window)
 	e.lastBlocked = now
 	e.lastCID = cid
 	e.lastSrc = src
 	e.lastErr = err
 
-	if e.hits > g.cfg.tripThreshold {
+	if e.hitCount >= g.cfg.tripThreshold {
+		// This hit is tripThreshold+1 inside the trailing window: trip the gate.
+		e.hits = e.hitCount + 1
+		e.hitHead = 0
+		e.hitCount = 0
 		g.markTrippedLocked(e)
 		e.firstBlocked = now
 		e.lastSummary = now
@@ -340,6 +337,7 @@ func (g *floodGate) recordBlock(
 		return floodDrop, nil
 	}
 
+	e.appendHitLocked(now, g.cfg.tripThreshold)
 	return floodPass, nil
 }
 
@@ -374,8 +372,9 @@ func (g *floodGate) checkIngress(proto string, src, dst netip.AddrPort) (bool, *
 		flushed := g.buildAndClearSummary(owner, now)
 		g.unmarkTrippedLocked(owner)
 		owner.generation++
+		owner.hitHead = 0
+		owner.hitCount = 0
 		owner.hits = 0
-		owner.windowStart = now
 		owner.lastBlocked = now
 		owner.lastSummary = time.Time{}
 		return false, flushed
@@ -404,9 +403,11 @@ func (g *floodGate) checkIngress(proto string, src, dst netip.AddrPort) (bool, *
 
 // clearAllowed removes any primary and matching ingress entries once a flow is
 // explicitly allowed, ensuring immediate recovery without waiting for TTL expiry.
-func (g *floodGate) clearAllowed(uid, proto string, src, dst netip.AddrPort) {
-	if g == nil || g.active.Load() <= 0 {
-		return
+// It returns any pending coalescedSummary for a cleared tripped entry so callers
+// do not lose suppressed counts.
+func (g *floodGate) clearAllowed(uid, proto string, src, dst netip.AddrPort) *coalescedSummary {
+	if g == nil {
+		return nil
 	}
 	if uid == "" {
 		uid = unknownFloodUID
@@ -415,37 +416,28 @@ func (g *floodGate) clearAllowed(uid, proto string, src, dst netip.AddrPort) {
 	dst = unmapAddrPort(dst)
 	fk := floodKey{uid: uid, proto: proto, dst: dst}
 	ik := ingressKey{proto: proto, srcAddr: src.Addr(), dst: dst}
-	dk := dstKey{proto: proto, dst: dst}
 	now := g.now()
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	e, hasPrimary := g.entries[fk]
-	otherTripped := g.trippedByDst[dk] > 0
-	if hasPrimary && e.tripped {
-		otherTripped = g.trippedByDst[dk] > 1
-	}
-
 	if ie, ok := g.ingress[ik]; ok {
-		if ie.owner == nil || ie.owner.removed || !ie.owner.tripped {
-			g.removeIngress(ie)
-		} else if ie.ownerUID == uid {
-			g.removeIngress(ie)
-			if otherTripped {
-				g.markContestedLocked(ik, now)
-			}
-		} else {
-			g.removeIngress(ie)
-			g.markContestedLocked(ik, now)
-		}
-	} else if otherTripped {
+		g.removeIngress(ie)
+	}
+	// Always mark the port-agnostic ingress tuple contested on any allowed flow
+	// so both trip->allow and allow->trip cross-UID orderings avoid collateral drops.
+	if ik.srcAddr.IsValid() && ik.dst.IsValid() {
 		g.markContestedLocked(ik, now)
 	}
 
-	if hasPrimary {
+	var flushed *coalescedSummary
+	if e, hasPrimary := g.entries[fk]; hasPrimary {
+		if e.tripped && e.suppressed > 0 {
+			flushed = g.buildAndClearSummary(e, now)
+		}
 		g.removeEntry(e)
 	}
+	return flushed
 }
 
 // flush emits coalesced summaries for all tripped entries with pending
@@ -643,6 +635,56 @@ func (g *floodGate) snapshotAndClearSummary(e *floodEntry, now time.Time) coales
 	e.suppressed = 0
 	e.lastSummary = now
 	return s
+}
+
+func (e *floodEntry) ensureHitRing(capSize int) {
+	if cap(e.hitTimes) < capSize {
+		e.hitTimes = make([]time.Time, capSize)
+	} else if len(e.hitTimes) < capSize {
+		e.hitTimes = e.hitTimes[:capSize]
+	}
+}
+
+func (e *floodEntry) resetHitsLocked(now time.Time, capSize int) {
+	e.ensureHitRing(capSize)
+	e.hitTimes[0] = now
+	e.hitHead = 0
+	e.hitCount = 1
+	e.hits = 1
+	e.firstBlocked = now
+}
+
+func (e *floodEntry) pruneHitsLocked(now time.Time, window time.Duration) {
+	n := len(e.hitTimes)
+	if n == 0 {
+		e.hitHead = 0
+		e.hitCount = 0
+		e.hits = 0
+		return
+	}
+	for e.hitCount > 0 && now.Sub(e.hitTimes[e.hitHead]) > window {
+		e.hitHead++
+		if e.hitHead == n {
+			e.hitHead = 0
+		}
+		e.hitCount--
+	}
+	e.hits = e.hitCount
+	if e.hitCount > 0 {
+		e.firstBlocked = e.hitTimes[e.hitHead]
+	}
+}
+
+func (e *floodEntry) appendHitLocked(now time.Time, capSize int) {
+	e.ensureHitRing(capSize)
+	n := len(e.hitTimes)
+	idx := (e.hitHead + e.hitCount) % n
+	e.hitTimes[idx] = now
+	if e.hitCount == 0 {
+		e.firstBlocked = now
+	}
+	e.hitCount++
+	e.hits = e.hitCount
 }
 
 func (g *floodGate) pushEntryFront(e *floodEntry) {

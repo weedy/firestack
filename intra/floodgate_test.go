@@ -103,6 +103,103 @@ func TestFloodGateWindowExpiry(t *testing.T) {
 	}
 }
 
+func TestFloodGateSlidingWindowStraddle(t *testing.T) {
+	clk := newFakeClock(time.Unix(1_700_000_000, 0))
+	g := newTestFloodGate(clk)
+	src := netip.MustParseAddrPort("10.111.222.1:40009")
+	dst := netip.MustParseAddrPort("198.51.100.11:443")
+
+	// 1 hit at t=0.
+	if act, _ := g.recordBlock("10042", "tcp", src, dst, "cid", errTestBlocked); act != floodPass {
+		t.Fatalf("t=0 hit 1: got %v, want floodPass", act)
+	}
+
+	// 15 hits at t=7.9s (16 total in [0, 7.9s]).
+	clk.Advance(7900 * time.Millisecond)
+	for i := 0; i < 15; i++ {
+		if act, _ := g.recordBlock("10042", "tcp", src, dst, "cid", errTestBlocked); act != floodPass {
+			t.Fatalf("t=7.9s hit %d: got %v, want floodPass", i+1, act)
+		}
+	}
+
+	// Advance to t=8.1s: the t=0 hit falls out of the trailing 8s window.
+	// 1st hit at t=8.1s makes 16 hits in trailing 8s -> floodPass.
+	clk.Advance(200 * time.Millisecond)
+	if act, _ := g.recordBlock("10042", "tcp", src, dst, "cid", errTestBlocked); act != floodPass {
+		t.Fatalf("t=8.1s hit 1: got %v, want floodPass (16 in trailing 8s)", act)
+	}
+
+	// 2nd hit at t=8.1s makes 17 hits in trailing 8s -> floodDrop.
+	if act, _ := g.recordBlock("10042", "tcp", src, dst, "cid", errTestBlocked); act != floodDrop {
+		t.Fatalf("t=8.1s hit 2: got %v, want floodDrop (17 in trailing 8s)", act)
+	}
+	if got := g.active.Load(); got != 1 {
+		t.Fatalf("active=%d, want 1", got)
+	}
+}
+
+func TestFloodGateClearAllowedUntripped(t *testing.T) {
+	clk := newFakeClock(time.Unix(1_700_000_000, 0))
+	g := newTestFloodGate(clk)
+	src := netip.MustParseAddrPort("10.111.222.1:40010")
+	dst := netip.MustParseAddrPort("198.51.100.12:443")
+
+	for i := 0; i < defaultFloodTripThreshold; i++ {
+		if act, _ := g.recordBlock("10042", "tcp", src, dst, "cid", errTestBlocked); act != floodPass {
+			t.Fatalf("hit %d: got %v, want floodPass", i+1, act)
+		}
+	}
+	if got := g.active.Load(); got != 0 {
+		t.Fatalf("active=%d, want 0 before trip", got)
+	}
+
+	if sum := g.clearAllowed("10042", "tcp", src, dst); sum != nil {
+		t.Fatalf("expected nil summary for untripped clearAllowed, got %+v", sum)
+	}
+	if entries, _ := g.stats(); entries != 0 {
+		t.Fatalf("entries=%d, want 0 after clearing untripped entry", entries)
+	}
+
+	// Next blocked hit must start fresh at hit #1 and pass.
+	if act, _ := g.recordBlock("10042", "tcp", src, dst, "cid", errTestBlocked); act != floodPass {
+		t.Fatalf("post-clear hit 1: got %v, want floodPass", act)
+	}
+}
+
+func TestFloodGateContestedDstAllowThenTrip(t *testing.T) {
+	clk := newFakeClock(time.Unix(1_700_000_000, 0))
+	g := newTestFloodGate(clk)
+	srcA := netip.MustParseAddrPort("10.111.222.1:41011")
+	srcB := netip.MustParseAddrPort("10.111.222.1:41012")
+	dst := netip.MustParseAddrPort("203.0.113.89:443")
+
+	// UID B is allowed FIRST (before UID A trips, while active == 0).
+	g.clearAllowed("10002", "tcp", srcB, dst)
+
+	// Now UID A trips the same (proto, srcAddr, dst).
+	for i := 0; i < defaultFloodTripThreshold+1; i++ {
+		g.recordBlock("10001", "tcp", srcA, dst, "cid-a", errTestBlocked)
+	}
+	if dropped, _ := g.checkIngress("tcp", srcB, dst); dropped {
+		t.Fatal("allow->trip contested destination must not populate ingress entry")
+	}
+	if dropped, _ := g.checkIngress("tcp", srcA, dst); dropped {
+		t.Fatal("allow->trip contested destination must stay uncached while contested")
+	}
+	if act, _ := g.recordBlock("10001", "tcp", srcA, dst, "cid-a", errTestBlocked); act != floodDrop {
+		t.Fatalf("uid A got %v, want floodDrop", act)
+	}
+
+	// After contested TTL expires, re-tripping UID A populates ingress again.
+	clk.Advance(defaultFloodGateTTL)
+	for i := 0; i < defaultFloodTripThreshold+1; i++ {
+		g.recordBlock("10001", "tcp", srcA, dst, "cid-a", errTestBlocked)
+	}
+	if dropped, _ := g.checkIngress("tcp", srcA, dst); !dropped {
+		t.Fatal("expected ingress allowed again after contested TTL expired")
+	}
+}
+
 func TestFloodGateRollingTTLAndRecovery(t *testing.T) {
 	clk := newFakeClock(time.Unix(1_700_000_000, 0))
 	g := newTestFloodGate(clk)
@@ -295,7 +392,11 @@ func TestFloodGateClearAllowed(t *testing.T) {
 		t.Fatal("expected ingress fast-path active before clearAllowed")
 	}
 
-	g.clearAllowed("10042", "udp", src, dst)
+	flushed := g.clearAllowed("10042", "udp", src, dst)
+	// Hit #17 sets suppressed=1 and checkIngress above increments it to 2.
+	if flushed == nil || flushed.Suppressed != 2 {
+		t.Fatalf("expected pending summary with Suppressed=2 on clearAllowed, got %+v", flushed)
+	}
 
 	if got := g.active.Load(); got != 0 {
 		t.Fatalf("active=%d, want 0 after clearAllowed", got)
