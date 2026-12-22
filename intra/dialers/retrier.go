@@ -733,8 +733,9 @@ func (r *retrier) Write(b []byte) (int, error) {
 
 	n, err := c.Write(b)
 	if err != nil {
-		err = errors.Join(log.EE("retrier: write: %s: [%s=>%s]; b: %d/%d (retried? %t); after: %s; err? %v",
-			r.dialerID(), laddr(c), r.raddr, n, len(b), r.retryCompleted(), core.FmtTimeAsPeriod(start), err), err)
+		log.E("retrier: write: %s: [%s=>%s]; b: %d/%d (retried? %t); after: %s; err? %v",
+			r.dialerID(), laddr(c), r.raddr, n, len(b), r.retryCompleted(), core.FmtTimeAsPeriod(start), err)
+		err = fmt.Errorf("retrier: write: %w", err)
 	}
 	return n, err
 }
@@ -809,7 +810,8 @@ func (r *retrier) WriteTo(w io.Writer) (bytes int64, err error) {
 		r.dialerID(), canOptimizeWriteTo, optimizedWriteTo, c, laddr(c), r.raddr, bytes, core.FmtTimeAsPeriod(start), err)
 
 	if err != nil {
-		err = errors.Join(log.EE(msg), err)
+		log.E(msg)
+		err = fmt.Errorf("retrier: writerto: %w", err)
 	} else {
 		log.V(msg)
 	}
@@ -896,7 +898,8 @@ func (r *retrier) ReadFrom(reader io.Reader) (bytes int64, err error) {
 		r.dialerID(), canOptimizeReadFrom, optimizedReadFrom, c, pinnedID, pinned, laddr(c), r.raddr, bytes, core.FmtTimeAsPeriod(start), err)
 
 	if err != nil {
-		err = errors.Join(log.EE(msg), err)
+		log.E(msg)
+		err = fmt.Errorf("retrier: readfrom: %w", err)
 	} else {
 		log.V(msg)
 	}
