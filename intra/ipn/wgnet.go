@@ -62,6 +62,34 @@ func unmapLocal464(ip netip.Addr) (netip.Addr, bool) {
 	return v4, true
 }
 
+func filterDialAddrs(allAddrs []netip.Addr, port uint16, acceptV4, acceptV6 bool) []netip.AddrPort {
+	var addrs []netip.AddrPort
+	for _, ip := range allAddrs {
+		ip = ip.Unmap()
+		if local464Prefix.Contains(ip) {
+			if v4, _ := unmapLocal464(ip); v4.IsValid() && acceptV4 {
+				addrs = append(addrs, netip.AddrPortFrom(v4, port))
+			}
+			continue
+		}
+		if rfc6052Prefix.Contains(ip) {
+			if acceptV6 {
+				addrs = append(addrs, netip.AddrPortFrom(ip, port))
+			}
+			if acceptV4 {
+				if v4, _ := unmapLocal464(ip); v4.IsValid() {
+					addrs = append(addrs, netip.AddrPortFrom(v4, port))
+				}
+			}
+			continue
+		}
+		if (ip.Is4() && acceptV4) || (ip.Is6() && acceptV6) {
+			addrs = append(addrs, netip.AddrPortFrom(ip, port))
+		}
+	}
+	return addrs
+}
+
 // intra/tcp expects dst conns to confirm to core.TCPConn
 var _ core.TCPConn = (*gonet.TCPConn)(nil)
 
@@ -149,19 +177,7 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 		return nil, &net.OpError{Op: "dial", Err: reserr}
 	}
 
-	var addrs []netip.AddrPort
-	for _, ip := range allAddrs {
-		ip = ip.Unmap()
-		if v4, wasLocal464 := unmapLocal464(ip); wasLocal464 {
-			if !v4.IsValid() {
-				continue
-			}
-			ip = v4
-		}
-		if (ip.Is4() && acceptV4) || (ip.Is6() && acceptV6) {
-			addrs = append(addrs, netip.AddrPortFrom(ip, uint16(port)))
-		}
-	}
+	addrs := filterDialAddrs(allAddrs, uint16(port), acceptV4, acceptV6)
 	if len(addrs) == 0 && len(allAddrs) != 0 {
 		log.W("wg: %s dial: no suitable address for %q / %v", tnet.id, host, allAddrs)
 		return nil, &net.OpError{Op: "dial", Err: errNoSuitableAddress}

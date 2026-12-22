@@ -140,6 +140,74 @@ func TestWgtunDialFamilyAndLocal464Filter(t *testing.T) {
 	}
 }
 
+func TestFilterDialAddrsRFC6052AndLocal464(t *testing.T) {
+	nat64 := netip.MustParseAddr("64:ff9b::808:808")
+	local464 := netip.MustParseAddr("64:ff9b:1:fffe::102:304")
+	v4Fallback := netip.MustParseAddr("8.8.8.8")
+	local464V4 := netip.MustParseAddr("1.2.3.4")
+
+	tests := []struct {
+		name     string
+		in       netip.Addr
+		acceptV4 bool
+		acceptV6 bool
+		want     []netip.AddrPort
+	}{
+		{
+			name:     "v6-only or tcp6 keeps rfc6052 as ipv6",
+			in:       nat64,
+			acceptV4: false,
+			acceptV6: true,
+			want:     []netip.AddrPort{netip.AddrPortFrom(nat64, 443)},
+		},
+		{
+			name:     "dual-stack keeps rfc6052 ipv6 with ipv4 fallback",
+			in:       nat64,
+			acceptV4: true,
+			acceptV6: true,
+			want: []netip.AddrPort{
+				netip.AddrPortFrom(nat64, 443),
+				netip.AddrPortFrom(v4Fallback, 443),
+			},
+		},
+		{
+			name:     "v4-only uses rfc6052 embedded ipv4",
+			in:       nat64,
+			acceptV4: true,
+			acceptV6: false,
+			want:     []netip.AddrPort{netip.AddrPortFrom(v4Fallback, 443)},
+		},
+		{
+			name:     "v6-only rejects local464",
+			in:       local464,
+			acceptV4: false,
+			acceptV6: true,
+			want:     nil,
+		},
+		{
+			name:     "v4-only de-NATs local464",
+			in:       local464,
+			acceptV4: true,
+			acceptV6: false,
+			want:     []netip.AddrPort{netip.AddrPortFrom(local464V4, 443)},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := filterDialAddrs([]netip.Addr{tc.in}, 443, tc.acceptV4, tc.acceptV6)
+			if len(got) != len(tc.want) {
+				t.Fatalf("filterDialAddrs(%s, v4=%v, v6=%v) = %v, want %v", tc.in, tc.acceptV4, tc.acceptV6, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("filterDialAddrs[%d] = %v, want %v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestWgtunListenerIgnoresFamilyMismatch(t *testing.T) {
 	h := newTestWgtun(true, false)
 	h.status.Store(TOK)

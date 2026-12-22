@@ -364,7 +364,9 @@ func TestEvalSkipsRfc7050Discovery(t *testing.T) {
 }
 
 func TestAddNat64PrefixRejectsLocal464ForOtherResolvers(t *testing.T) {
-	d := newDns64(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d := newDns64(ctx)
 	if got := d.get(dnsx.Local464Resolver); len(got) == 0 {
 		t.Fatalf("expected Local464Resolver to be populated synchronously by newDns64")
 	}
@@ -401,7 +403,9 @@ func TestPauseOrResumeKeepsLocal464Intact(t *testing.T) {
 		}
 	})
 
-	d := newDns64(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d := newDns64(ctx)
 	before := d.get(dnsx.Local464Resolver)
 	if len(before) != 1 || before[0].String() != local464PrefixStr {
 		t.Fatalf("initial Local464Resolver = %v, want [%s]", before, local464PrefixStr)
