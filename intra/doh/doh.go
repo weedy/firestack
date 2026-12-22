@@ -605,7 +605,9 @@ func (t *transport) httpClientsFor(pid string) (c3, c *http.Client, p ipn.Proxy,
 		stale := p.Status() == ipn.END
 		if !stale {
 			cur, perr := t.proxies.ProxyFor(key)
-			stale = perr != nil || cur == nil || core.IsNil(cur) || cur != p
+			// Retain the cached client on transient ProxyFor errors (e.g. errGetProxyTimeout);
+			// evict only when the proxy is gone or replaced.
+			stale = errors.Is(perr, ipn.ErrProxyNotFound) || (perr == nil && (cur == nil || core.IsNil(cur) || cur != p))
 		}
 		if stale {
 			var oldC *http.Client
