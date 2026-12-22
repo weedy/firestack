@@ -53,6 +53,7 @@ type fakeProxy struct {
 
 func (p *fakeProxy) ID() string             { return p.id }
 func (p *fakeProxy) Handle() uint64         { return p.handle }
+func (p *fakeProxy) Status() int32          { return ipn.TOK }
 func (p *fakeProxy) GetAddr() string        { return "127.0.0.1:0" }
 func (p *fakeProxy) Router() x.Router       { return &fakeRouter{} }
 func (p *fakeProxy) Dialer() protect.RDialer {
