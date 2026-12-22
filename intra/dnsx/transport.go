@@ -847,7 +847,7 @@ runagain:
 		if ans1 != nil {
 			res2 = ans1
 		} else if nonalg != nil && !isAlgErr(err) {
-			if run == 1 {
+			if run == 1 && r.listener != nil {
 				realips := Netip2Csv(xdns.IPs(nonalg))
 				onUpstreamAnswerStart := time.Now()
 
