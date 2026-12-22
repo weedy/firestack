@@ -97,7 +97,11 @@ func InboundTCP(who string, s *stack.Stack, in net.Conn, to, from netip.AddrPort
 			return err
 		}
 	}
-	h.ReverseProxy(newgc, in, to, from)
+	// Propagate deferred establishment / handler failure back to callers
+	// (e.g. revtcp.Proxy) so they do not report success when ReverseProxy fails.
+	if !h.ReverseProxy(newgc, in, to, from) {
+		return errMissingEp
+	}
 	return nil
 }
 
