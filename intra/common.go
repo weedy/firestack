@@ -730,9 +730,24 @@ type aborter interface {
 
 // isAbnormalConnErr reports whether err represents an unexpected/abnormal
 // connection failure (excluding nil, io.EOF, net.ErrClosed, and context.Canceled).
+// Joined or wrapped errors are inspected recursively so that a JoinErr containing
+// both an expected error (e.g. io.EOF) and an unexpected failure returns true.
 func isAbnormalConnErr(err error) bool {
 	if err == nil {
 		return false
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range u.Unwrap() {
+			if isAbnormalConnErr(e) {
+				return true
+			}
+		}
+		return false
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := u.Unwrap(); inner != nil {
+			return isAbnormalConnErr(inner)
+		}
 	}
 	return !errors.Is(err, io.EOF) &&
 		!errors.Is(err, net.ErrClosed) &&
