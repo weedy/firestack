@@ -69,6 +69,10 @@ func (m *mockFwdListener) OnQuery(_, _, _, _ string, _ int) *x.DNSOpts {
 	return &x.DNSOpts{TIDCSV: "t1", UID: "1000"}
 }
 
+func (m *mockFwdListener) OnUpstreamAnswer(_, _ string, _ *x.DNSSummary, _ *x.DNSOpts, _ string) *x.DNSOpts {
+	return nil
+}
+
 type mockFwdTransport struct {
 	Transport
 	id     string
