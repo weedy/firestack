@@ -416,6 +416,10 @@ func (g *GTCPConn) Drop() {
 }
 
 func (g *GTCPConn) Close() error {
+	if c := g.conn(); c != nil {
+		go core.Close(c)
+		return nil
+	}
 	g.Abort()
 	return nil // g.conn.Close always returns nil; see gonet.TCPConn.Close
 }
