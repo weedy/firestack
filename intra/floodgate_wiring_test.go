@@ -305,7 +305,8 @@ func TestTCPPreOnFlowIngressBlackhole(t *testing.T) {
 
 	// Send 30 blocked TCP SYNs from rotating ephemeral source ports (40001..40030).
 	// Hits 1..16 fast-fail and hit 17 trips the gate; hits 18..30 must be dropped
-	// before onFlow() without invoking Preflow or Flow.
+	// before onFlow() without invoking Flow (BlockModeFilter still verifies UID
+	// via Preflow before dropping).
 	for i := 0; i < 30; i++ {
 		src := netip.AddrPortFrom(srcIP, uint16(40001+i))
 		if open := h.Proxy(&netstack.GTCPConn{}, src, dst); open {
@@ -750,5 +751,46 @@ func TestPreflowFallthroughNoRepeat(t *testing.T) {
 	}
 	if got := lC.flowCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 Flow call after timed-out attribution, got %d", got)
+	}
+}
+
+func TestTCPShouldDropToProxyNoRepeatPreflow(t *testing.T) {
+	useFilterBlockMode(t)
+
+	now := time.Unix(1700009000, 0)
+	fg := newFloodGate(floodGateConfig{
+		tripThreshold:   2,
+		window:          8 * time.Second,
+		gateTTL:         30 * time.Second,
+		ingressTTL:      5 * time.Second,
+		summaryInterval: 15 * time.Second,
+		now:             func() time.Time { return now },
+	})
+	lA := newRecordingListener("10001", ipn.Block)
+	h := newTestTCPHandler(t, lA, fg)
+	h.preDrop = newPreDropCache()
+	src := netip.MustParseAddrPort("10.111.222.1:48000")
+	dst := netip.MustParseAddrPort("198.51.100.99:443")
+
+	for i := 0; i < 3; i++ {
+		if open := h.Proxy(&netstack.GTCPConn{}, src, dst); open {
+			t.Fatalf("uid A hit %d: expected deny", i+1)
+		}
+	}
+	lA.waitSummaries(t, 2)
+
+	// UID B triggers a UID mismatch in ShouldDrop; falling through into Proxy
+	// must consume the cached Preflow result without invoking Preflow twice.
+	lB := newRecordingListener("10002", ipn.Exit)
+	h.listener = lB
+	if h.ShouldDrop(src, dst) {
+		t.Fatal("expected ShouldDrop=false for distinct UID B")
+	}
+	h.Proxy(&netstack.GTCPConn{}, src, dst)
+	if got := lB.preflowCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Preflow call across ShouldDrop+Proxy, got %d", got)
+	}
+	if got := lB.flowCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Flow call after ShouldDrop+Proxy fallthrough, got %d", got)
 	}
 }

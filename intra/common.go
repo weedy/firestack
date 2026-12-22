@@ -152,6 +152,10 @@ type preflowCache struct {
 	pre  *PreMark
 	cid  string
 	done bool
+	// ingressChecked is true when shouldDropIngressWithPreflow already ran a
+	// fresh procfs lookup and returned false, so TCP ShouldDrop->Proxy
+	// fallthrough does not rescan /proc/net immediately.
+	ingressChecked bool
 }
 
 // onFlow calls listener.Flow to determine egress rules and routes; thread-safe.
@@ -467,17 +471,17 @@ func (h *baseHandler) shouldDropIngressWithPreflow(src, target netip.AddrPort) (
 		// Require fresh /proc/net ownership evidence; never drop on a 30s cached UID.
 		procEntry := netstat.FindProcNetEntryFresh(h.proto, src, target)
 		if procEntry == nil || procEntry.UserID < 0 {
-			return false, preflowCache{}
+			return false, preflowCache{ingressChecked: true}
 		}
 		uid := strconv.Itoa(procEntry.UserID)
 		if isUnknownFloodUID(uid) || uid != ownerUID {
-			return false, preflowCache{}
+			return false, preflowCache{ingressChecked: true}
 		}
 		drop, flushed := h.fg.checkIngressForUID(uid, h.proto, src, target)
 		if flushed != nil {
 			h.queueCoalescedSummary(flushed)
 		}
-		return drop, preflowCache{}
+		return drop, preflowCache{ingressChecked: true}
 	default: // BlockModeFilter
 		if isUnknownFloodUID(ownerUID) || core.IsNil(h.listener) {
 			return false, preflowCache{}

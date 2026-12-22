@@ -43,17 +43,105 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
+const (
+	preDropCacheTTL = 5 * time.Second
+	preDropCacheMax = 256
+)
+
+type preDropKey struct {
+	src, dst netip.AddrPort
+}
+
+type preDropEntry struct {
+	pre     preflowCache
+	expires int64
+}
+
+// preDropCache holds consume-once ingress attribution results between
+// ShouldDrop and Proxy so TCP fallthrough never repeats Preflow or a fresh
+// /proc/net lookup.
+type preDropCache struct {
+	sync.Mutex
+	m map[preDropKey]preDropEntry
+}
+
+func newPreDropCache() *preDropCache {
+	return &preDropCache{m: make(map[preDropKey]preDropEntry)}
+}
+
+func (c *preDropCache) put(src, dst netip.AddrPort, pre preflowCache) {
+	if c == nil || (!pre.done && !pre.ingressChecked) {
+		return
+	}
+	now := time.Now().UnixNano()
+	c.Lock()
+	defer c.Unlock()
+	if c.m == nil {
+		c.m = make(map[preDropKey]preDropEntry)
+	}
+	if len(c.m) >= preDropCacheMax {
+		for k, v := range c.m {
+			if now >= v.expires {
+				delete(c.m, k)
+			}
+		}
+		if len(c.m) >= preDropCacheMax {
+			for k := range c.m {
+				delete(c.m, k)
+				break
+			}
+		}
+	}
+	c.m[preDropKey{src: src, dst: dst}] = preDropEntry{
+		pre:     pre,
+		expires: now + int64(preDropCacheTTL),
+	}
+}
+
+func (c *preDropCache) pop(src, dst netip.AddrPort) (preflowCache, bool) {
+	if c == nil {
+		return preflowCache{}, false
+	}
+	k := preDropKey{src: src, dst: dst}
+	c.Lock()
+	defer c.Unlock()
+	e, ok := c.m[k]
+	if !ok {
+		return preflowCache{}, false
+	}
+	delete(c.m, k)
+	if time.Now().UnixNano() >= e.expires {
+		return preflowCache{}, false
+	}
+	return e.pre, true
+}
+
+func (c *preDropCache) clear() {
+	if c == nil {
+		return
+	}
+	c.Lock()
+	clear(c.m)
+	c.Unlock()
+}
+
 type tcpHandler struct {
 	*baseHandler
-	nat *tcpNat
+	nat     *tcpNat
+	preDrop *preDropCache
 }
 
 var _ netstack.GPreDropper = (*tcpHandler)(nil)
 
 // ShouldDrop implements netstack.GPreDropper so cached flood-gate denies are
 // dropped before eager endpoint setup when HappyEyeballs is false.
+// Non-drop attribution results are stashed for consume-once reuse by Proxy.
 func (h *tcpHandler) ShouldDrop(src, target netip.AddrPort) bool {
-	return h.shouldDropIngress(src, target)
+	drop, cached := h.shouldDropIngressWithPreflow(src, target)
+	if !drop && (cached.done || cached.ingressChecked) {
+		h.preDrop.put(src, target, cached)
+	}
+	return drop
 }
 
 // TODO: replace with ExpMap
@@ -138,6 +226,7 @@ func NewTCPHandler(pctx context.Context, resolver dnsx.Resolver, prox ipn.ProxyP
 	h := &tcpHandler{
 		baseHandler: newBaseHandler(pctx, dnsx.NetTypeTCP, resolver, prox, listener),
 		nat:         newTCPNat(),
+		preDrop:     newPreDropCache(),
 	}
 
 	core.Gx("tcp.ps", h.processSummaries)
@@ -156,6 +245,12 @@ func (h *tcpHandler) Reset() {
 		clear(h.nat.m)
 		h.nat.Unlock()
 	}
+	h.preDrop.clear()
+}
+
+func (h *tcpHandler) End() {
+	h.baseHandler.End()
+	h.preDrop.clear()
 }
 
 // Error implements netstack.GTCPConnHandler.
@@ -301,10 +396,16 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		return deny
 	}
 
-	drop, cachedPre := h.shouldDropIngressWithPreflow(src, target)
-	if drop {
-		silentDrop(gconn)
-		return deny
+	var cachedPre preflowCache
+	if pre, ok := h.preDrop.pop(src, target); ok {
+		cachedPre = pre
+	} else {
+		var drop bool
+		drop, cachedPre = h.shouldDropIngressWithPreflow(src, target)
+		if drop {
+			silentDrop(gconn)
+			return deny
+		}
 	}
 
 	// flow/dns-override are nat-aware, as in, they can deal with
