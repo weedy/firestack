@@ -116,6 +116,16 @@ func (c *preDropCache) pop(src, dst netip.AddrPort) (preflowCache, bool) {
 	return e.pre, true
 }
 
+func (c *preDropCache) delete(src, dst netip.AddrPort) {
+	if c == nil {
+		return
+	}
+	k := preDropKey{src: src, dst: dst}
+	c.Lock()
+	defer c.Unlock()
+	delete(c.m, k)
+}
+
 func (c *preDropCache) clear() {
 	if c == nil {
 		return
@@ -140,6 +150,8 @@ func (h *tcpHandler) ShouldDrop(src, target netip.AddrPort) bool {
 	drop, cached := h.shouldDropIngressWithPreflow(src, target)
 	if !drop && (cached.done || cached.ingressChecked) {
 		h.preDrop.put(src, target, cached)
+	} else {
+		h.preDrop.delete(src, target)
 	}
 	return drop
 }
@@ -260,6 +272,7 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 	if !src.IsValid() || !dst.IsValid() {
 		return
 	}
+	h.preDrop.delete(src, dst)
 	res, undidAlg, realips, domains := h.onFlow(src, dst)
 
 	// Capture original pre-rewrite destination so flood-gate keys match

@@ -794,3 +794,38 @@ func TestTCPShouldDropToProxyNoRepeatPreflow(t *testing.T) {
 		t.Fatalf("expected 1 Flow call after ShouldDrop+Proxy fallthrough, got %d", got)
 	}
 }
+
+func TestTCPPreDropClearedOnDropOrError(t *testing.T) {
+	useFilterBlockMode(t)
+
+	fg := newFloodGate(defaultFloodGateConfig())
+	l := newRecordingListener("10001", ipn.Exit)
+	h := newTestTCPHandler(t, l, fg)
+	h.preDrop = newPreDropCache()
+
+	src := netip.MustParseAddrPort("10.111.222.1:49001")
+	dst := netip.MustParseAddrPort("198.51.100.201:443")
+
+	// 1. Error() clears preDrop for failed/aborted flows.
+	h.preDrop.put(src, dst, preflowCache{done: true, cid: "cid-10001"})
+	if _, ok := h.preDrop.pop(src, dst); !ok {
+		t.Fatal("expected preDrop entry to exist")
+	}
+	h.preDrop.put(src, dst, preflowCache{done: true, cid: "cid-10001"})
+	h.Error(nil, src, dst, errors.New("aborted"))
+	if _, ok := h.preDrop.pop(src, dst); ok {
+		t.Fatal("expected preDrop to be cleared after Error()")
+	}
+
+	// 2. ShouldDrop() deletes stale preDrop entry when it drops.
+	h.preDrop.put(src, dst, preflowCache{done: true, cid: "cid-10001"})
+	for i := 0; i < defaultFloodTripThreshold+1; i++ {
+		fg.recordBlock("10001", "tcp", src, dst, "cid", errTestBlocked)
+	}
+	if !h.ShouldDrop(src, dst) {
+		t.Fatal("expected ShouldDrop=true for tripped flow")
+	}
+	if _, ok := h.preDrop.pop(src, dst); ok {
+		t.Fatal("expected preDrop to be cleared after ShouldDrop drops")
+	}
+}
