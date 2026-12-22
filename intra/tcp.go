@@ -270,13 +270,22 @@ func (h *tcpHandler) handleError(gconn core.MinConn, src, dst netip.AddrPort, er
 			err = core.JoinErr(errTcpFirewalled, err)
 		}
 		stalling = true
-		core.Go("tcp.stall."+fid, func() {
-			defer clos(gconn)
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds; err %v",
-				cid, src, dst, domains, realips, uid, secs, err)
-		})
+		if shouldStallBlockedTCP(dst) {
+			core.Go("tcp.stall."+fid, func() {
+				defer clos(gconn)
+				defer h.queueSummary(smm.done(err))
+				secs := h.stall(fid)
+				log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds; err %v",
+					cid, src, dst, domains, realips, uid, secs, err)
+			})
+		} else {
+			core.Go("tcp.nostall."+fid, func() {
+				defer clos(gconn)
+				defer h.queueSummary(smm.done(err))
+				log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; no stall; err %v",
+					cid, src, dst, domains, realips, uid, err)
+			})
+		}
 		return
 	}
 
@@ -374,6 +383,16 @@ func sameFamily(a, b netip.Addr) bool {
 	return a.Is4() == b.Is4()
 }
 
+// shouldStallBlockedTCP returns false only for DoT (port 853) so Android
+// Private DNS ("Automatic") probes fail fast instead of stalling fallback to
+// plain DNS. Port-53 DNS and all other blocked flows keep stall() enabled.
+func shouldStallBlockedTCP(target netip.AddrPort) bool {
+	if !target.IsValid() {
+		return true
+	}
+	return target.Port() != 853
+}
+
 // Proxy implements netstack.GTCPConnHandler
 // It must be called from a goroutine.
 func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort) (open bool) {
@@ -434,13 +453,22 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		} else {
 			err = errTcpFirewalled
 		}
-		core.Go("tcp.stall."+fid, func() {
-			defer clos(gconn)
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds",
-				cid, src, target, domains, realips, uid, secs)
-		})
+		if shouldStallBlockedTCP(target) {
+			core.Go("tcp.stall."+fid, func() {
+				defer clos(gconn)
+				defer h.queueSummary(smm.done(err))
+				secs := h.stall(fid)
+				log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds",
+					cid, src, target, domains, realips, uid, secs)
+			})
+		} else {
+			core.Go("tcp.nostall."+fid, func() {
+				defer clos(gconn)
+				defer h.queueSummary(smm.done(err))
+				log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s; no stall",
+					cid, src, target, domains, realips, uid)
+			})
+		}
 		return deny
 	}
 
