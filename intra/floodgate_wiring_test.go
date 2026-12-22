@@ -798,8 +798,16 @@ func TestTCPShouldDropToProxyNoRepeatPreflow(t *testing.T) {
 func TestTCPPreDropClearedOnDropOrError(t *testing.T) {
 	useFilterBlockMode(t)
 
-	fg := newFloodGate(defaultFloodGateConfig())
-	l := newRecordingListener("10001", ipn.Exit)
+	now := time.Unix(1700009500, 0)
+	fg := newFloodGate(floodGateConfig{
+		tripThreshold:   2,
+		window:          8 * time.Second,
+		gateTTL:         30 * time.Second,
+		ingressTTL:      5 * time.Second,
+		summaryInterval: 15 * time.Second,
+		now:             func() time.Time { return now },
+	})
+	l := newRecordingListener("10001", ipn.Block)
 	h := newTestTCPHandler(t, l, fg)
 	h.preDrop = newPreDropCache()
 
@@ -818,10 +826,13 @@ func TestTCPPreDropClearedOnDropOrError(t *testing.T) {
 	}
 
 	// 2. ShouldDrop() deletes stale preDrop entry when it drops.
-	h.preDrop.put(src, dst, preflowCache{done: true, cid: "cid-10001"})
-	for i := 0; i < defaultFloodTripThreshold+1; i++ {
-		fg.recordBlock("10001", "tcp", src, dst, "cid", errTestBlocked)
+	for i := 0; i < 3; i++ {
+		if open := h.Proxy(&netstack.GTCPConn{}, src, dst); open {
+			t.Fatalf("hit %d: expected deny", i+1)
+		}
 	}
+	l.waitSummaries(t, 2)
+	h.preDrop.put(src, dst, preflowCache{done: true, cid: "cid-10001"})
 	if !h.ShouldDrop(src, dst) {
 		t.Fatal("expected ShouldDrop=true for tripped flow")
 	}
