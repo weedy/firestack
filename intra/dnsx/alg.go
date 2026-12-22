@@ -1577,7 +1577,7 @@ func (t *dnsgateway) q(t1, t2 Transport, preset []netip.Addr, origin, network, s
 	// for t1, ansin's already evaluated for ans0000 in querySecondary
 	// (secans.pri is set to true). ansin may be from t2 (if t2 != nil),
 	// ans64, which is a modified ansin, depending on settings.PtMode
-	ans0000 := isUpstreamSinkholed(ansin, t.isLocalOrUndelegated(qname)) // ansin is not nil; ans64 may be nil
+	ans0000 := isUpstreamSinkholed(ansin, t.isLocalOrUndelegated(qname) || usefixed) // ansin is not nil; ans64 may be nil
 
 	if ans0000 {
 		smm.BlockedTarget = qname
