@@ -563,6 +563,118 @@ func TestFloodGateConcurrentNoGoroutineLeak(t *testing.T) {
 	}
 }
 
+func TestFloodGateContestedOverflowDisablesIngress(t *testing.T) {
+	clk := newFakeClock(time.Unix(1_700_000_000, 0))
+	cfg := defaultFloodGateConfig()
+	cfg.now = clk.Now
+	cfg.maxIngress = 4
+	g := newFloodGate(cfg)
+
+	srcA := netip.MustParseAddrPort("10.111.222.1:42001")
+	srcB := netip.MustParseAddrPort("10.111.222.1:42002")
+	dst := netip.MustParseAddrPort("203.0.113.150:443")
+
+	// UID A trips dst and UID B allows dst, creating a contested mark for dst.
+	for i := 0; i < defaultFloodTripThreshold+1; i++ {
+		g.recordBlock("10001", "tcp", srcA, dst, "cid-a", errTestBlocked)
+	}
+	g.clearAllowed("10002", "tcp", srcB, dst)
+
+	// Normal unrelated allowed flows overflow g.contested past maxIngress.
+	for i := 0; i < cfg.maxIngress+4; i++ {
+		otherDst := netip.AddrPortFrom(
+			netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)}),
+			443,
+		)
+		g.clearAllowed("10099", "tcp", srcB, otherDst)
+	}
+
+	g.mu.Lock()
+	contestedLen := len(g.contested)
+	disabledUntil := g.ingressDisabledUntil
+	g.mu.Unlock()
+	if contestedLen > cfg.maxIngress {
+		t.Fatalf("contested len=%d exceeds maxIngress=%d", contestedLen, cfg.maxIngress)
+	}
+	if disabledUntil == 0 {
+		t.Fatal("expected ingressDisabledUntil to be set after live contested eviction")
+	}
+
+	// Re-blocking dst from UID A must still drop at recordBlock, but must NOT
+	// re-enable ingress caching before the evicted protection would have expired.
+	if act, _ := g.recordBlock("10001", "tcp", srcA, dst, "cid-a", errTestBlocked); act != floodDrop {
+		t.Fatalf("uid A got %v, want floodDrop", act)
+	}
+	if dropped, _ := g.checkIngress("tcp", srcB, dst); dropped {
+		t.Fatal("checkIngress must not drop UID B while contested overflow protection is active")
+	}
+
+	// Once the discarded protection expiry passes, ingress caching resumes.
+	clk.Advance(defaultFloodGateTTL + time.Second)
+	for i := 0; i < defaultFloodTripThreshold+1; i++ {
+		g.recordBlock("10001", "tcp", srcA, dst, "cid-a", errTestBlocked)
+	}
+	if dropped, _ := g.checkIngress("tcp", srcA, dst); !dropped {
+		t.Fatal("expected ingress caching to resume after overflow protection expired")
+	}
+}
+
+func TestFloodGateClockSampledUnderLock(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	var mu sync.Mutex
+	cur := base
+	cfg := defaultFloodGateConfig()
+	cfg.tripThreshold = 2
+	cfg.now = func() time.Time {
+		if gMu := mu.TryLock(); !gMu {
+			t.Error("clock sampled outside expected mutex order")
+		} else {
+			mu.Unlock()
+		}
+		return cur
+	}
+	g := newFloodGate(cfg)
+
+	src := netip.MustParseAddrPort("10.111.222.1:43001")
+	dst := netip.MustParseAddrPort("203.0.113.151:443")
+
+	// Verify monotonic ordered arrivals keep sliding window accurate.
+	if act, _ := g.recordBlock("10001", "tcp", src, dst, "cid-1", errTestBlocked); act != floodPass {
+		t.Fatalf("hit 1 got %v, want floodPass", act)
+	}
+	cur = base.Add(100 * time.Millisecond)
+	if act, _ := g.recordBlock("10001", "tcp", src, dst, "cid-2", errTestBlocked); act != floodPass {
+		t.Fatalf("hit 2 got %v, want floodPass", act)
+	}
+	cur = base.Add(defaultFloodWindow + 50*time.Millisecond)
+	if act, _ := g.recordBlock("10001", "tcp", src, dst, "cid-3", errTestBlocked); act != floodPass {
+		t.Fatalf("hit 3 after window expiry got %v, want floodPass", act)
+	}
+
+	// Verify g.now() is invoked only while g.mu is held across locked methods.
+	var calls atomic.Int32
+	cfg2 := defaultFloodGateConfig()
+	cfg2.tripThreshold = 1
+	g2 := newFloodGate(cfg2)
+	g2.cfg.now = func() time.Time {
+		if g2.mu.TryLock() {
+			g2.mu.Unlock()
+			t.Error("g.now() called without holding g.mu")
+		}
+		calls.Add(1)
+		return base
+	}
+	g2.recordBlock("10001", "tcp", src, dst, "cid", errTestBlocked)
+	g2.recordBlock("10001", "tcp", src, dst, "cid", errTestBlocked) // trips active > 0
+	g2.checkIngress("tcp", src, dst)
+	g2.clearAllowed("10001", "tcp", src, dst)
+	g2.flush()
+	g2.reset()
+	if calls.Load() < 5 {
+		t.Fatalf("expected g.now() calls across locked methods, got %d", calls.Load())
+	}
+}
+
 func BenchmarkFloodGate_TCPTrippedHotDrop(b *testing.B) {
 	clk := newFakeClock(time.Unix(1_700_000_000, 0))
 	g := newTestFloodGate(clk)

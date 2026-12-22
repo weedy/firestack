@@ -208,7 +208,8 @@ type floodGate struct {
 	ingressHead *ingressEntry
 	ingressTail *ingressEntry
 
-	contested map[ingressKey]int64
+	contested            map[ingressKey]int64
+	ingressDisabledUntil int64 // UnixNano; disables ingress caching after contested eviction
 }
 
 // newFloodGate constructs a bounded floodGate using cfg, filling unset fields
@@ -250,11 +251,11 @@ func (g *floodGate) recordBlock(
 	}
 	src = unmapAddrPort(src)
 	dst = unmapAddrPort(dst)
-	now := g.now()
 	fk := floodKey{uid: uid, proto: proto, dst: dst}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
 
 	e, ok := g.entries[fk]
 	if !ok {
@@ -350,11 +351,15 @@ func (g *floodGate) checkIngress(proto string, src, dst netip.AddrPort) (bool, *
 	}
 	src = unmapAddrPort(src)
 	dst = unmapAddrPort(dst)
-	now := g.now()
 	ik := ingressKey{proto: proto, srcAddr: src.Addr(), dst: dst}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
+
+	if g.isIngressDisabledLocked(now.UnixNano()) {
+		return false, nil
+	}
 
 	ie, ok := g.ingress[ik]
 	if !ok {
@@ -416,10 +421,10 @@ func (g *floodGate) clearAllowed(uid, proto string, src, dst netip.AddrPort) *co
 	dst = unmapAddrPort(dst)
 	fk := floodKey{uid: uid, proto: proto, dst: dst}
 	ik := ingressKey{proto: proto, srcAddr: src.Addr(), dst: dst}
-	now := g.now()
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
 
 	if ie, ok := g.ingress[ik]; ok {
 		g.removeIngress(ie)
@@ -446,10 +451,10 @@ func (g *floodGate) flush() []coalescedSummary {
 	if g == nil {
 		return nil
 	}
-	now := g.now()
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
 
 	var out []coalescedSummary
 	for e := g.entryHead; e != nil; e = e.next {
@@ -465,10 +470,10 @@ func (g *floodGate) reset() []coalescedSummary {
 	if g == nil {
 		return nil
 	}
-	now := g.now()
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
 
 	var out []coalescedSummary
 	for e := g.entryHead; e != nil; e = e.next {
@@ -489,6 +494,7 @@ func (g *floodGate) reset() []coalescedSummary {
 	g.ingressTail = nil
 
 	g.contested = make(map[ingressKey]int64)
+	g.ingressDisabledUntil = 0
 
 	g.active.Store(0)
 	return out
@@ -515,7 +521,8 @@ func (g *floodGate) upsertIngressLocked(
 	now time.Time,
 ) {
 	ik := ingressKey{proto: proto, srcAddr: src.Addr(), dst: dst}
-	if g.isContestedLocked(ik, now.UnixNano()) {
+	nowNano := now.UnixNano()
+	if g.isIngressDisabledLocked(nowNano) || g.isContestedLocked(ik, nowNano) {
 		return
 	}
 	if ie, ok := g.ingress[ik]; ok {
@@ -546,6 +553,17 @@ func (g *floodGate) upsertIngressLocked(
 	}
 }
 
+func (g *floodGate) isIngressDisabledLocked(nowNano int64) bool {
+	if g.ingressDisabledUntil == 0 {
+		return false
+	}
+	if nowNano >= g.ingressDisabledUntil {
+		g.ingressDisabledUntil = 0
+		return false
+	}
+	return true
+}
+
 func (g *floodGate) isContestedLocked(ik ingressKey, nowNano int64) bool {
 	if len(g.contested) == 0 {
 		return false
@@ -572,8 +590,13 @@ func (g *floodGate) markContestedLocked(ik ingressKey, now time.Time) {
 			delete(g.contested, k)
 		}
 	}
+	// If live contested entries must be evicted to stay bounded, conservatively
+	// disable ingress caching until the discarded protection would have expired.
 	for len(g.contested) > g.cfg.maxIngress {
-		for k := range g.contested {
+		for k, v := range g.contested {
+			if v > g.ingressDisabledUntil {
+				g.ingressDisabledUntil = v
+			}
 			delete(g.contested, k)
 			break
 		}
