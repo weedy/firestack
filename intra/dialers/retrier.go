@@ -587,6 +587,9 @@ func (r *retrier) Read(buf []byte) (n int, err error) {
 				// if not, clear any deadlines set by the retrier
 				_ = c.SetReadDeadline(r.readDeadline)
 				_ = c.SetWriteDeadline(r.writeDeadline)
+				if err == nil {
+					r.pinDialer()
+				}
 			}
 			logeor(err, note)("retrier: read: %s: #%d + (mult? %d / %d) [%s<=%s]; rshortt: %s / rfullt: %s; b: %d/%d; err? %v",
 				r.dialerID(), r.retryCount, len(r.dialers), r.nextDialerIdx, laddr(c), r.raddr, core.FmtPeriod(r.timeout), core.FmtTimeAsPeriod(r.readDeadline), n, len(buf), err)
@@ -846,16 +849,7 @@ func (r *retrier) ReadFrom(reader io.Reader) (bytes int64, err error) {
 		return bytes, io.ErrUnexpectedEOF
 	}
 
-	pinned := false
-	pinnedID := ""
-	if r.multidial {
-		if ipp := asAddrPort(r.raddr); ipp.IsValid() {
-			// cache the dialer ID for the IP:port pair
-			pinnedID = r.dialerID()
-			ippPins.Put(ipp, pinnedID)
-			pinned = true
-		}
-	}
+	pinnedID, pinned := r.pinDialer()
 
 	// check if reader is SyscallConn (sendfile) or *net.TCPConn (splice)
 	// as tcp.ReadFrom otherwise won't be optimized but rather use built-in
@@ -905,6 +899,19 @@ func (r *retrier) ReadFrom(reader io.Reader) (bytes int64, err error) {
 		err = log.EE(msg)
 	} else {
 		log.V(msg)
+	}
+	return
+}
+
+// pinDialer caches the dialer ID for the remote IP:port when multidial is enabled.
+func (r *retrier) pinDialer() (pinnedID string, pinned bool) {
+	if r.multidial {
+		if ipp := asAddrPort(r.raddr); ipp.IsValid() {
+			// cache the dialer ID for the IP:port pair
+			pinnedID = r.dialerID()
+			ippPins.Put(ipp, pinnedID)
+			pinned = true
+		}
 	}
 	return
 }
