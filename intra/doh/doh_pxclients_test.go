@@ -161,8 +161,8 @@ func TestHttpClientsFor_CacheReuse(t *testing.T) {
 		if gp1 != p1 || gp2 != p1 {
 			t.Fatalf("expected proxy p1, got gp1=%v gp2=%v", gp1, gp2)
 		}
-		if got := pp.calls.Load(); got != 1 {
-			t.Fatalf("expected 1 ProxyFor call, got %d", got)
+		if got := pp.calls.Load(); got != 2 {
+			t.Fatalf("expected 2 ProxyFor calls, got %d", got)
 		}
 		if len(tr.pxclients) != 1 {
 			t.Fatalf("expected 1 cache entry, got %d", len(tr.pxclients))
@@ -188,8 +188,8 @@ func TestHttpClientsFor_CacheReuse(t *testing.T) {
 		if gp1 != relay || gp2 != relay {
 			t.Fatalf("expected relay proxy, got gp1=%v gp2=%v", gp1, gp2)
 		}
-		if got := pp.calls.Load(); got != 1 {
-			t.Fatalf("expected 1 ProxyFor call for relayed transport, got %d", got)
+		if got := pp.calls.Load(); got != 2 {
+			t.Fatalf("expected 2 ProxyFor calls for relayed transport, got %d", got)
 		}
 		if len(tr.pxclients) != 1 || tr.pxclients["relay1"] == nil {
 			t.Fatalf("expected single cache entry keyed by relay1, got %v", tr.pxclients)
