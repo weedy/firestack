@@ -809,7 +809,7 @@ func (r *retrier) WriteTo(w io.Writer) (bytes int64, err error) {
 		r.dialerID(), canOptimizeWriteTo, optimizedWriteTo, c, laddr(c), r.raddr, bytes, core.FmtTimeAsPeriod(start), err)
 
 	if err != nil {
-		err = log.EE(msg)
+		err = errors.Join(log.EE(msg), err)
 	} else {
 		log.V(msg)
 	}
@@ -896,7 +896,7 @@ func (r *retrier) ReadFrom(reader io.Reader) (bytes int64, err error) {
 		r.dialerID(), canOptimizeReadFrom, optimizedReadFrom, c, pinnedID, pinned, laddr(c), r.raddr, bytes, core.FmtTimeAsPeriod(start), err)
 
 	if err != nil {
-		err = log.EE(msg)
+		err = errors.Join(log.EE(msg), err)
 	} else {
 		log.V(msg)
 	}
