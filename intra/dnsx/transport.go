@@ -847,6 +847,34 @@ runagain:
 		if ans1 != nil {
 			res2 = ans1
 		} else if nonalg != nil && !isAlgErr(err) {
+			if run == 1 {
+				realips := Netip2Csv(xdns.IPs(nonalg))
+				onUpstreamAnswerStart := time.Now()
+
+				pref2, ouacompleted := core.Grx("r.onUA."+smm.FID+"."+qname, func(_ context.Context) (*x.DNSOpts, error) {
+					return r.listener.OnUpstreamAnswer(who, fid, smm, pref.Copy(), realips), nil
+				}, answerTimeout)
+
+				onUpstreamAnswerDone = time.Since(onUpstreamAnswerStart).Seconds()
+
+				if !ouacompleted {
+					log.W4(smm.FID, "dns: fwd: 8 for %s[%s] (fid: %s); onQueryTime: %s, onAnswerTime: %s; preferences2 missing for %s:%d; ips? %s",
+						smm.ID, uid, smm.FID, core.FmtSecsFloat(onQueryDone), core.FmtSecsFloat(onUpstreamAnswerDone), qname, qtyp, realips)
+					smm.Status = ClientError
+					smm.Msg = errOnUpstreamAnsTimeout.Error()
+					smm.ID = NoDNS
+					return nil, NoDNS, errOnUpstreamAnsTimeout
+				}
+
+				if pref2 != nil && len(pref2.TIDCSV) > 0 && pref2.TIDCSV != pref.TIDCSV {
+					pref = pref2
+					if log.Verbose {
+						log.V4(smm.FID, "dns: fwd: 9 for %s[%s] (fid: %s); onQueryTime: %s / onAnswerTime: %s; preferences2 changed for %s:%d; ips? %s; new prefs: %v",
+							smm.ID, uid, smm.FID, core.FmtSecsFloat(onQueryDone), core.FmtSecsFloat(onUpstreamAnswerDone), qname, qtyp, realips, pref2)
+					}
+					goto runagain // re-run with new pids
+				}
+			}
 			res2 = nonalg
 		}
 		// both err and res2 are set when res2 has rcode error or servfail

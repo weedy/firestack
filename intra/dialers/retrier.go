@@ -733,8 +733,8 @@ func (r *retrier) Write(b []byte) (int, error) {
 
 	n, err := c.Write(b)
 	if err != nil {
-		err = log.EE("retrier: write: %s: [%s=>%s]; b: %d/%d (retried? %t); after: %s; err? %v",
-			r.dialerID(), laddr(c), r.raddr, n, len(b), r.retryCompleted(), core.FmtTimeAsPeriod(start), err)
+		err = errors.Join(log.EE("retrier: write: %s: [%s=>%s]; b: %d/%d (retried? %t); after: %s; err? %v",
+			r.dialerID(), laddr(c), r.raddr, n, len(b), r.retryCompleted(), core.FmtTimeAsPeriod(start), err), err)
 	}
 	return n, err
 }
