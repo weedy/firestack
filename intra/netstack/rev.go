@@ -167,6 +167,9 @@ func (t *revtcp) Proxy(in *GTCPConn, src, dst netip.AddrPort) bool {
 	// to t.revstack to dial into; src is remote to t.revstack
 	// ex: src 1.1.1.1:5555 / dst 10.0.1.1:1111
 	err := InboundTCP(t.o, t.revstack, in, t.revipp(dst), src, t.reverser)
+	if err != nil {
+		core.CloseConn(in)
+	}
 	logeif(err)("rev: %s: revtcp: Proxy %v <= %v; err? %v", t.o, src, dst, err)
 	return err == nil
 }
@@ -196,6 +199,9 @@ func (u *revudp) Proxy(in *GUDPConn, src, dst netip.AddrPort) bool {
 	}
 	// see: revtcp.Proxy
 	err := InboundUDP(u.o, u.revstack, in, u.revipp(dst), src, u.reverser)
+	if err != nil {
+		core.CloseConn(in)
+	}
 	logeif(err)("rev: %s: revudp: Proxy %v <= %v; err? %v", u.o, src, dst, err)
 	return err == nil
 }
@@ -213,6 +219,9 @@ func (u *revudp) ProxyMux(in *GUDPConn, src, dst netip.AddrPort, mux DemuxerFn) 
 	}
 	// TODO: impl mux/demux
 	err := InboundUDP(u.o, u.revstack, in, u.revipp(dst), src, u.reverser)
+	if err != nil {
+		core.CloseConn(in)
+	}
 	logeif(err)("rev: %s: revudp: ProxyMux %v <= %v; err? %v", u.o, src, dst, err)
 	return err == nil
 }
