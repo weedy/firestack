@@ -79,10 +79,16 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 		realips = target.Addr().String()
 		undidAlg = false
 	}
-	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
+	targetIsLocalNat64 := !core.IsNil(h.resolver) && h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
 
 	preferred, _, _ := filterFamilyForDialing(h.resolver, realips)
 	dst := h.oneRealIPPort(preferred, target, !undidAlg && !targetIsLocalNat64)
+	// Raw `msg` carries the ICMP version matching `target`'s IP family (v4=type 8,
+	// v6=type 128). Do not send it over a ping socket of the opposite family (e.g.
+	// ICMPv4 written to udp6 after X46 translation); keep `dst` family-aligned.
+	if dst.Addr().Unmap().Is4() != target.Addr().Unmap().Is4() {
+		dst = target
+	}
 	// on Android, uid is always "unknown" for icmp
 	cid, uid, _, pids := h.judge(res)
 	smm := icmpSummary(cid, uid)
@@ -176,6 +182,6 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	logev4(cid, err)("t.icmp: ingress: read(%v <= %v / %v) ping done (send: %d, recv: %d, rtt: %s); postflow? %t; err? %v",
 		source, from, dst, tx, rx, core.FmtPeriod(rtt), awaited, err)
 
-	// TODO: on timeout errs, return false?
-	return true // echoed
+	// Propagate write/read errors instead of unconditionally reporting echoed=true.
+	return err == nil
 }

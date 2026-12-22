@@ -621,7 +621,7 @@ func makeAnyAddrPort(src, dst netip.AddrPort) netip.AddrPort {
 // It may add DNS64 prefix of the local network to IPv4 addresses while preserving raw IPv4 fallbacks.
 func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, maybeIncludeOrig bool, cap int) []netip.AddrPort {
 	ptmode := settings.PtMode.Load()
-	cantranslate := ptmode != settings.PtModeNone && r != nil
+	cantranslate := ptmode != settings.PtModeNone && !core.IsNil(r)
 	// client sets force46 if the dialers report v4 but the underlying network is v6
 	force46 := cantranslate && (ptmode == settings.PtModeForce || ptmode == settings.PtModeForce46)
 	use4 := dialers.Use4()
@@ -870,7 +870,7 @@ func filterFamilyForDialing(r dnsx.Resolver, ipcsv string) (included []netip.Add
 	}
 	translated := false
 	cantranslate := settings.PtMode.Load() != settings.PtModeNone
-	if cantranslate && r != nil && use6 && len(filtered) <= 0 && len(unfiltered) > 0 && !has6 {
+	if cantranslate && !core.IsNil(r) && use6 && len(filtered) <= 0 && len(unfiltered) > 0 && !has6 {
 		// apply current dns64 prefix since there's no other v6 to dial
 		for _, ip := range unfiltered {
 			if ip.Is4() {
@@ -929,8 +929,12 @@ func (h *baseHandler) maybeReplaceDest(res *Mark, target *netip.AddrPort) bool {
 	if res == nil || len(res.IP) <= 0 || target == nil {
 		return false
 	}
-	if resip, err := netip.ParseAddr(res.IP); err == nil && ipok(resip) {
+	if resip, err := netip.ParseAddr(res.IP); err == nil {
+		// Unmap before ipok so IPv4-mapped unspecified (::ffff:0.0.0.0) is rejected.
 		resip = resip.Unmap()
+		if !ipok(resip) {
+			return false
+		}
 		// if res.IP is set, then use it as the target
 		if log.Debug {
 			log.D4(res.CID, "%s: proxy: %s %s target instead of %s",

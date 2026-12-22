@@ -698,3 +698,40 @@ func TestTcpErrOnNoRoutePerDstipp(t *testing.T) {
 		}
 	})
 }
+
+func TestPrePushGuards284(t *testing.T) {
+	saveRoutingGlobals(t)
+
+	t.Run("maybeReplaceDest_rejects_mapped_unspecified", func(t *testing.T) {
+		h := &baseHandler{proto: "udp"}
+		target := netip.MustParseAddrPort("1.1.1.1:53")
+		if h.maybeReplaceDest(&Mark{CID: "c1", IP: "::ffff:0.0.0.0"}, &target) {
+			t.Fatalf("expected ::ffff:0.0.0.0 to be rejected, target=%v", target)
+		}
+		if target != netip.MustParseAddrPort("1.1.1.1:53") {
+			t.Fatalf("expected target unchanged, got %v", target)
+		}
+	})
+
+	t.Run("typed_nil_resolver_no_panic", func(t *testing.T) {
+		dialers.IPProtos(settings.IP6)
+		settings.PtMode.Store(settings.PtModeAuto)
+		var typedNil *fakeRoutingResolver
+		orig := netip.MustParseAddrPort("1.1.1.1:443")
+		_ = makeIPPorts(typedNil, []netip.Addr{orig.Addr()}, orig, true, 0)
+		_, _, _ = filterFamilyForDialing(typedNil, "1.1.1.1")
+	})
+
+	t.Run("dialUDPTarget_guards_nil_proxy_and_dialer", func(t *testing.T) {
+		src := netip.MustParseAddrPort("10.0.0.1:5000")
+		dst := netip.MustParseAddrPort("1.1.1.1:53")
+		var typedNilPx *fakeRoutingProxy
+		if _, err := dialUDPTarget(typedNilPx, "c1", "wg0", src, dst, true); !errors.Is(err, errUdpSetupConn) {
+			t.Fatalf("typed-nil proxy: got err=%v, want errUdpSetupConn", err)
+		}
+		nilDialerPx := &fakeRoutingProxy{id: "wg0", dialer: nil}
+		if _, err := dialUDPTarget(nilDialerPx, "c2", "wg0", src, dst, true); !errors.Is(err, errUdpSetupConn) {
+			t.Fatalf("nil dialer: got err=%v, want errUdpSetupConn", err)
+		}
+	})
+}

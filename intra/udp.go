@@ -434,17 +434,28 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 // dialUDPTarget dials selectedTarget over UDP, attempting family-aligned DialBind when
 // port-forwarding is enabled and falling back to Dial if DialBind fails.
 func dialUDPTarget(px ipn.Proxy, cid, pxid string, src, selectedTarget netip.AddrPort, canportfwd bool) (pc protect.Conn, err error) {
+	if core.IsNil(px) {
+		return nil, errUdpSetupConn
+	}
+	d := px.Dialer()
+	if core.IsNil(d) {
+		return nil, errUdpSetupConn
+	}
 	dialbindOK := false
 	if canportfwd {
 		if boundSrc := makeAnyAddrPort(src, selectedTarget); boundSrc.IsValid() {
-			pc, err = px.Dialer().DialBind("udp", boundSrc.String(), selectedTarget.String())
+			pc, err = d.DialBind("udp", boundSrc.String(), selectedTarget.String())
 			dialbindOK = err == nil
 			logwif4(cid, !dialbindOK)("udp: %s dialbind ok? %t (%s [%s] => %s via %s); err? %v",
 				cid, dialbindOK, src, boundSrc, selectedTarget, pxid, err)
+			if !dialbindOK && pc != nil {
+				clos(pc)
+				pc = nil
+			}
 		}
 	}
 	if !dialbindOK {
-		pc, err = px.Dialer().Dial("udp", selectedTarget.String())
+		pc, err = d.Dial("udp", selectedTarget.String())
 	}
 	return pc, err
 }
