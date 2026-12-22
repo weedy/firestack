@@ -145,8 +145,23 @@ func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 	return
 }
 
+// preflowCache carries an attribution attempt performed during ingress flood
+// checking so TCP/UDP fallthrough into onFlow() does not repeat Preflow
+// (especially after a timeout).
+type preflowCache struct {
+	pre  *PreMark
+	cid  string
+	done bool
+}
+
 // onFlow calls listener.Flow to determine egress rules and routes; thread-safe.
 func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidAlg bool, ips, doms string) {
+	return h.onFlowWithPreflow(localaddr, target, preflowCache{})
+}
+
+// onFlowWithPreflow is like onFlow but reuses an earlier Preflow attempt when
+// cached.done is true (including timed-out attempts where cached.pre is nil).
+func (h *baseHandler) onFlowWithPreflow(localaddr, target netip.AddrPort, cached preflowCache) (fm *Mark, undidAlg bool, ips, doms string) {
 	blockmode := settings.BlockMode.Load()
 	fm = optionsBlock
 	// BlockModeNone returns false, BlockModeSink returns true
@@ -185,10 +200,20 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 
 	var pdoms, blocklists string
 
-	cid := core.Rand64()
-	pre, _ := core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
-		return h.listener.Preflow(proto, int32(uid), cid, src, dst), nil
-	}, onPreFlowTimeout)
+	var cid string
+	var pre *PreMark
+	if cached.done {
+		cid = cached.cid
+		if len(cid) == 0 {
+			cid = core.Rand64()
+		}
+		pre = cached.pre
+	} else {
+		cid = core.Rand64()
+		pre, _ = core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
+			return h.listener.Preflow(proto, int32(uid), cid, src, dst), nil
+		}, onPreFlowTimeout)
+	}
 
 	hasPre := pre != nil
 	if hasPre && pre != nil /*nilaway*/ && len(pre.UID) > 0 {
@@ -409,44 +434,53 @@ func (h *baseHandler) sendCoalescedSummary(c *coalescedSummary) {
 // flood-gate ingress deny. Outside BlockModeSink it verifies the owning UID
 // before dropping so one UID's deny never blackholes another UID sharing src IP.
 func (h *baseHandler) shouldDropIngress(src, target netip.AddrPort) bool {
+	drop, _ := h.shouldDropIngressWithPreflow(src, target)
+	return drop
+}
+
+// shouldDropIngressWithPreflow performs the ingress flood-gate check and
+// returns any Preflow attribution result (including timed-out attempts) so
+// TCP/UDP fallthrough into onFlowWithPreflow never repeats Preflow.
+func (h *baseHandler) shouldDropIngressWithPreflow(src, target netip.AddrPort) (bool, preflowCache) {
 	if h == nil || h.fg == nil || !src.IsValid() || !target.IsValid() {
-		return false
+		return false, preflowCache{}
 	}
 	ownerUID, ok := h.fg.peekIngress(h.proto, src, target)
 	if !ok {
-		return false
+		return false, preflowCache{}
 	}
 
 	blockmode := settings.BlockMode.Load()
 	switch blockmode {
 	case settings.BlockModeNone:
-		return false
+		return false, preflowCache{}
 	case settings.BlockModeSink:
 		drop, flushed := h.fg.checkIngress(h.proto, src, target)
 		if flushed != nil {
 			h.queueCoalescedSummary(flushed)
 		}
-		return drop
+		return drop, preflowCache{}
 	case settings.BlockModeFilterProc:
 		if isUnknownFloodUID(ownerUID) {
-			return false
+			return false, preflowCache{}
 		}
-		procEntry := netstat.FindProcNetEntry(h.proto, src, target)
+		// Require fresh /proc/net ownership evidence; never drop on a 30s cached UID.
+		procEntry := netstat.FindProcNetEntryFresh(h.proto, src, target)
 		if procEntry == nil || procEntry.UserID < 0 {
-			return false
+			return false, preflowCache{}
 		}
 		uid := strconv.Itoa(procEntry.UserID)
 		if isUnknownFloodUID(uid) || uid != ownerUID {
-			return false
+			return false, preflowCache{}
 		}
 		drop, flushed := h.fg.checkIngressForUID(uid, h.proto, src, target)
 		if flushed != nil {
 			h.queueCoalescedSummary(flushed)
 		}
-		return drop
+		return drop, preflowCache{}
 	default: // BlockModeFilter
 		if isUnknownFloodUID(ownerUID) || core.IsNil(h.listener) {
-			return false
+			return false, preflowCache{}
 		}
 		network := h.proto
 		if network == "icmp" && target.Addr().Is6() {
@@ -457,17 +491,18 @@ func (h *baseHandler) shouldDropIngress(src, target netip.AddrPort) bool {
 		pre, ok := core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
 			return h.listener.Preflow(proto, int32(UNKNOWN_UID), cid, src.String(), target.String()), nil
 		}, onPreFlowTimeout)
+		cached := preflowCache{pre: pre, cid: cid, done: true}
 		if !ok || pre == nil || isUnknownFloodUID(pre.UID) {
-			return false
+			return false, cached
 		}
 		if pre.UID != ownerUID {
-			return false
+			return false, cached
 		}
 		drop, flushed := h.fg.checkIngressForUID(pre.UID, h.proto, src, target)
 		if flushed != nil {
 			h.queueCoalescedSummary(flushed)
 		}
-		return drop
+		return drop, cached
 	}
 }
 

@@ -225,7 +225,8 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	// Fast-path ingress drop before onFlow(), Establish(), or mux.associate()
 	// when this (proto, src, target) tuple is cached under an active flood gate
 	// for the same owning UID.
-	if h.shouldDropIngress(src, target) {
+	drop, cachedPre := h.shouldDropIngressWithPreflow(src, target)
+	if drop {
 		clos(gconn)
 		return nil, nil, nil
 	}
@@ -233,7 +234,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	mux := dmx != nil // also disabled for loopback mode, for now
 
 	// flow is alg/nat-aware, do not change target or any addrs
-	res, undidAlg, realips, domains := h.onFlow(src, target)
+	res, undidAlg, realips, domains := h.onFlowWithPreflow(src, target, cachedPre)
 
 	// Capture original pre-rewrite destination so flood-gate keys match
 	// pre-onFlow() shouldDropIngress(src, origTarget).

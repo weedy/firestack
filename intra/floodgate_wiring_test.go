@@ -535,6 +535,9 @@ func TestCrossUIDPreOnFlowIsolation(t *testing.T) {
 			t.Fatal("expected ShouldDrop=true for tripped uid A")
 		}
 
+		// Wait for the two fast-fail summaries from UID A before replacing h.listener
+		// so sendSummary() cannot race with listener replacement or leak into lB.
+		l.waitSummaries(t, 2)
 		// UID B shares the exact same src IP + dst and has never called clearAllowed.
 		// It must NOT be dropped by UID A's cached deny.
 		lB := newRecordingListener("10002", ipn.Exit)
@@ -561,6 +564,9 @@ func TestCrossUIDPreOnFlowIsolation(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			_, _, _ = h.Connect(nil, src, dst, nil)
 		}
+		// Wait for the two fast-fail summaries from UID A before replacing h.listener
+		// so sendSummary() cannot race with listener replacement or leak into lB.
+		lA.waitSummaries(t, 2)
 		lB := newRecordingListener("10002", ipn.Exit)
 		h.listener = lB
 		if h.shouldDropIngress(src, dst) {
@@ -688,5 +694,61 @@ func TestUnknownUIDNeverCrossDrops(t *testing.T) {
 	}
 	if _, ingress := fg.stats(); ingress != 0 {
 		t.Fatalf("expected ingress=0 for sentinel UIDs, got %d", ingress)
+	}
+}
+
+func TestPreflowFallthroughNoRepeat(t *testing.T) {
+	useFilterBlockMode(t)
+
+	now := time.Unix(1700008000, 0)
+	fg := newFloodGate(floodGateConfig{
+		tripThreshold:   2,
+		window:          8 * time.Second,
+		gateTTL:         30 * time.Second,
+		ingressTTL:      5 * time.Second,
+		summaryInterval: 15 * time.Second,
+		now:             func() time.Time { return now },
+	})
+	lA := newRecordingListener("10001", ipn.Block)
+	h := newTestTCPHandler(t, lA, fg)
+	src := netip.MustParseAddrPort("10.111.222.1:47000")
+	dst := netip.MustParseAddrPort("198.51.100.95:443")
+
+	for i := 0; i < 3; i++ {
+		if open := h.Proxy(&netstack.GTCPConn{}, src, dst); open {
+			t.Fatalf("uid A hit %d: expected deny", i+1)
+		}
+	}
+	lA.waitSummaries(t, 2)
+
+	// UID B triggers a UID mismatch in shouldDropIngressWithPreflow; fallthrough
+	// into onFlowWithPreflow must reuse that Preflow result without calling it twice.
+	lB := newRecordingListener("10002", ipn.Exit)
+	h.listener = lB
+	drop, cached := h.shouldDropIngressWithPreflow(src, dst)
+	if drop {
+		t.Fatal("expected drop=false for distinct UID B")
+	}
+	if !cached.done || cached.pre == nil || cached.pre.UID != "10002" {
+		t.Fatalf("expected cached preflow for UID 10002, got %+v", cached)
+	}
+	h.onFlowWithPreflow(src, dst, cached)
+	if got := lB.preflowCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Preflow call across check+fallthrough, got %d", got)
+	}
+	if got := lB.flowCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Flow call after fallthrough, got %d", got)
+	}
+
+	// Simulate a timed-out Preflow (done=true, pre=nil): onFlowWithPreflow must
+	// not invoke Preflow again and must still call Flow().
+	lC := newRecordingListener("10003", ipn.Exit)
+	h.listener = lC
+	h.onFlowWithPreflow(src, dst, preflowCache{cid: "cid-timeout", done: true})
+	if got := lC.preflowCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 Preflow calls after timed-out attribution, got %d", got)
+	}
+	if got := lC.flowCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Flow call after timed-out attribution, got %d", got)
 	}
 }

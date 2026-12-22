@@ -301,14 +301,15 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		return deny
 	}
 
-	if h.shouldDropIngress(src, target) {
+	drop, cachedPre := h.shouldDropIngressWithPreflow(src, target)
+	if drop {
 		silentDrop(gconn)
 		return deny
 	}
 
 	// flow/dns-override are nat-aware, as in, they can deal with
 	// nat-ed ips just fine, and so, use target as-is instead of ipx4
-	res, undidAlg, realips, domains := h.onFlow(src, target)
+	res, undidAlg, realips, domains := h.onFlowWithPreflow(src, target, cachedPre)
 
 	// Capture original pre-rewrite destination so flood-gate keys match
 	// pre-onFlow() shouldDropIngress(src, origTarget).
