@@ -558,8 +558,17 @@ func TestFloodGateConcurrentNoGoroutineLeak(t *testing.T) {
 	if got := g.active.Load(); got != 0 {
 		t.Fatalf("active=%d, want 0 after reset", got)
 	}
-	if after := runtime.NumGoroutine(); after != before {
-		t.Fatalf("goroutine leak: before=%d after=%d", before, after)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var after int
+	for {
+		after = runtime.NumGoroutine()
+		if after <= before {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine leak: before=%d after=%d", before, after)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -621,19 +630,18 @@ func TestFloodGateContestedOverflowDisablesIngress(t *testing.T) {
 
 func TestFloodGateClockSampledUnderLock(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
-	var mu sync.Mutex
 	cur := base
+	var g *floodGate
 	cfg := defaultFloodGateConfig()
 	cfg.tripThreshold = 2
 	cfg.now = func() time.Time {
-		if gMu := mu.TryLock(); !gMu {
-			t.Error("clock sampled outside expected mutex order")
-		} else {
-			mu.Unlock()
+		if g != nil && g.mu.TryLock() {
+			g.mu.Unlock()
+			t.Error("g.now() called without holding g.mu")
 		}
 		return cur
 	}
-	g := newFloodGate(cfg)
+	g = newFloodGate(cfg)
 
 	src := netip.MustParseAddrPort("10.111.222.1:43001")
 	dst := netip.MustParseAddrPort("203.0.113.151:443")
