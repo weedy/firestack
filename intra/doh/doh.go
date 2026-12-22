@@ -515,6 +515,11 @@ func (t *transport) purgeProxyClients() {
 		defer t.pxcmu.RUnlock()
 		return maps.Clone(t.pxclients)
 	}
+	proxyOf := func(pxtr *proxytransport) ipn.Proxy {
+		t.pxcmu.RLock()
+		defer t.pxcmu.RUnlock()
+		return pxtr.p
+	}
 	for id, pxtr := range all() {
 		if pxtr == nil {
 			t.pxcmu.Lock()
@@ -523,7 +528,7 @@ func (t *transport) purgeProxyClients() {
 			}
 			t.pxcmu.Unlock()
 			continue
-		} else if pxtr.p == nil || core.IsNil(pxtr.p) {
+		} else if p := proxyOf(pxtr); p == nil || core.IsNil(p) {
 			rmclient(id, pxtr)
 		} else if core.IsNil(t.proxies) {
 			continue
@@ -532,7 +537,7 @@ func (t *transport) purgeProxyClients() {
 			log.W("doh: purge proxy clients: %s %v", id, err)
 			continue
 		} else {
-			diff := pxtr.p != orig
+			diff := proxyOf(pxtr) != orig
 			note := log.V
 			if diff {
 				note = log.I

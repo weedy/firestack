@@ -163,7 +163,7 @@ func (c *deadlineStreamMockConn) RemoteAddr() net.Addr {
 func TestRwextReadFromWriteToDeadlines(t *testing.T) {
 	origOpts := settings.GetDialerOpts()
 	t.Cleanup(func() {
-		settings.SetDialerOpts(origOpts.Strat, origOpts.Retry, origOpts.ReadTimeoutSec, origOpts.WriteTimeoutSec, origOpts.LowerKeepAlive)
+		settings.SetDialerOpts(origOpts.Strat, origOpts.Retry, origOpts.ReadBufferSize, origOpts.ReadTimeoutSec, origOpts.LowerKeepAlive)
 	})
 
 	t.Run("zero_deadlines_delegates_to_fastpath", func(t *testing.T) {
@@ -241,7 +241,7 @@ func (c *tcpCountingConn) SyscallConn() (syscall.RawConn, error) {
 func TestForwardPreservesRwextWhenTimeoutPositive(t *testing.T) {
 	origOpts := settings.GetDialerOpts()
 	t.Cleanup(func() {
-		settings.SetDialerOpts(origOpts.Strat, origOpts.Retry, origOpts.ReadTimeoutSec, origOpts.WriteTimeoutSec, origOpts.LowerKeepAlive)
+		settings.SetDialerOpts(origOpts.Strat, origOpts.Retry, origOpts.ReadBufferSize, origOpts.ReadTimeoutSec, origOpts.LowerKeepAlive)
 	})
 	settings.SetDialerOpts(origOpts.Strat, origOpts.Retry, 5, 5, origOpts.LowerKeepAlive)
 

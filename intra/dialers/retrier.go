@@ -518,16 +518,14 @@ func (r *retrier) Read(buf []byte) (n int, err error) {
 
 	r.mu.Lock()
 	c := r.conn // r.conn may be provisional or final connection
-	rdeadline := r.readDeadline
-	done := r.retryCompleted()
+	if c != nil && r.retryCompleted() {
+		// Re-apply caller's read deadline on every Read after retry completes
+		// so deadline extensions remain effective without clobbering retry readWait.
+		_ = c.SetReadDeadline(r.readDeadline)
+	}
 	r.mu.Unlock()
 
 	if c != nil {
-		// Re-apply caller's read deadline on every Read after retry completes
-		// so deadline extensions remain effective without clobbering retry readWait.
-		if done {
-			_ = c.SetReadDeadline(rdeadline)
-		}
 		for reads := range maxEmptyReads {
 			n, err = c.Read(buf)
 			if n == 0 && err == nil { // no data and no error
@@ -719,7 +717,10 @@ func (r *retrier) Write(b []byte) (int, error) {
 
 	r.mu.Lock()
 	c := r.conn // retry has completed, so r.conn is final and may not need locking?
-	wdeadline := r.writeDeadline
+	if c != nil {
+		// Re-apply caller's write deadline on every Write.
+		_ = c.SetWriteDeadline(r.writeDeadline)
+	}
 	r.mu.Unlock()
 	if c == nil {
 		cerr := log.EE("retrier: write: %s: [] => %s (b: %d, tee: %d), not retrying, but no conn; after: %s",
@@ -727,8 +728,6 @@ func (r *retrier) Write(b []byte) (int, error) {
 		return 0, core.JoinErr(cerr, errNilConn)
 	}
 
-	// Re-apply caller's write deadline on every Write.
-	_ = c.SetWriteDeadline(wdeadline)
 	n, err := c.Write(b)
 	if err != nil {
 		err = log.EE("retrier: write: %s: [%s=>%s]; b: %d/%d (retried? %t); after: %s; err? %v",
