@@ -288,6 +288,10 @@ func TestEchoReplyUnreachableSuppressesMalformedAndMulticast(t *testing.T) {
 		raw  []byte
 	}{
 		{
+			name: "v4 multicast src",
+			raw:  buildEcho4(t, netip.MustParseAddr("224.0.0.1"), netip.MustParseAddr("1.1.1.1"), 1, 1, []byte("x")),
+		},
+		{
 			name: "v4 multicast dst",
 			raw:  buildEcho4(t, netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("224.0.0.1"), 1, 1, []byte("x")),
 		},
@@ -298,6 +302,10 @@ func TestEchoReplyUnreachableSuppressesMalformedAndMulticast(t *testing.T) {
 		{
 			name: "v4 unspecified src",
 			raw:  buildEcho4(t, netip.MustParseAddr("0.0.0.0"), netip.MustParseAddr("1.1.1.1"), 1, 1, []byte("x")),
+		},
+		{
+			name: "v6 multicast src",
+			raw:  buildEcho6(t, netip.MustParseAddr("ff02::1"), netip.MustParseAddr("2606:4700:4700::1111"), 1, 1, []byte("x")),
 		},
 		{
 			name: "v6 multicast dst",

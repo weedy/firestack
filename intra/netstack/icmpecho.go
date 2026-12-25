@@ -250,11 +250,11 @@ func (r *icmpResponder) echoReply(pkt *wire.Parsed, d []byte, ok bool) ([]byte, 
 		if !ok {
 			(&icmpHdr).Type = wire.ICMP4Unreachable
 			(&icmpHdr).Code = wire.ICMP4HostUnreachable
-			// RFC 1812 §4.3.2.3: never emit ICMP errors for unspecified source,
-			// multicast, or limited-broadcast destinations.
+			// RFC 1812 §4.3.2.3: never emit ICMP errors for unspecified or multicast
+			// sources, multicast, or limited-broadcast destinations.
 			origSrc := pkt.Src.Addr()
 			origDst := pkt.Dst.Addr()
-			if !origSrc.Is4() || origSrc.IsUnspecified() || origDst.IsMulticast() || origDst == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+			if !origSrc.Is4() || origSrc.IsUnspecified() || origSrc.IsMulticast() || origDst.IsMulticast() || origDst == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 				return nil, 0, 0, icmpHdr.Stringer(), nil
 			}
 			// Replace echo id/seq/data with 4-byte zero unused field + quoted original packet.
@@ -272,11 +272,11 @@ func (r *icmpResponder) echoReply(pkt *wire.Parsed, d []byte, ok bool) ([]byte, 
 		if !ok {
 			(&icmpHdr).Type = wire.ICMP6Unreachable
 			(&icmpHdr).Code = wire.ICMP6NoRoute
-			// RFC 4443 §2.4(e): never emit ICMPv6 errors for unspecified source
-			// or multicast destinations.
+			// RFC 4443 §2.4(e): never emit ICMPv6 errors for unspecified or multicast
+			// sources, or multicast destinations.
 			origSrc := pkt.Src.Addr()
 			origDst := pkt.Dst.Addr()
-			if !origSrc.Is6() || origSrc.IsUnspecified() || origDst.IsMulticast() {
+			if !origSrc.Is6() || origSrc.IsUnspecified() || origSrc.IsMulticast() || origDst.IsMulticast() {
 				return nil, 0, 0, icmpHdr.Stringer(), nil
 			}
 			// Replace echo id/seq/data with 4-byte zero unused field + quoted original packet.
