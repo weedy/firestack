@@ -47,3 +47,29 @@ func TestLogeDowngradesTeardownErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLogeFor(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        tcpip.Error
+		invalidMTU bool
+		want       log.LogFn
+	}{
+		{name: "nil valid mtu uses verbose", err: nil, invalidMTU: false, want: log.V},
+		{name: "nil invalid mtu uses verbose", err: nil, invalidMTU: true, want: log.V},
+		{name: "invalid endpoint state valid mtu uses debug", err: &tcpip.ErrInvalidEndpointState{}, invalidMTU: false, want: log.D},
+		{name: "invalid endpoint state invalid mtu uses error", err: &tcpip.ErrInvalidEndpointState{}, invalidMTU: true, want: log.E},
+		{name: "other error valid mtu uses error", err: &tcpip.ErrNoBufferSpace{}, invalidMTU: false, want: log.E},
+		{name: "other error invalid mtu uses error", err: &tcpip.ErrNoBufferSpace{}, invalidMTU: true, want: log.E},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPtr := reflect.ValueOf(logeFor(tc.err, tc.invalidMTU)).Pointer()
+			wantPtr := reflect.ValueOf(tc.want).Pointer()
+			if gotPtr != wantPtr {
+				t.Fatalf("logeFor(%v, invalidMTU=%t) returned unexpected log function", tc.err, tc.invalidMTU)
+			}
+		})
+	}
+}

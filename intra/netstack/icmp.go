@@ -276,7 +276,7 @@ func (f *icmpForwarder) reply6(id stack.TransportEndpointID, pkt *stack.PacketBu
 				TOS:      replyclass,
 			}, replyPkt)
 		}
-		loge(err)("icmp: v6: %s: wrote reply to tun; err? %v", f.o, err)
+		logeFor(err, route.MTU() < header.IPv6MinimumMTU)("icmp: v6: %s: wrote reply to tun; err? %v", f.o, err)
 	})
 
 	return true
@@ -540,7 +540,7 @@ func (f *icmpForwarder) icmpErr6(id stack.TransportEndpointID, pkt *stack.Packet
 
 	werr := route.WriteHeaderIncludedPacket(icmpPkt)
 
-	loge(werr)("icmp: v6: %s: sent %d bytes to tun; err? %v", f.o, icmpPkt.Size(), werr)
+	logeFor(werr, route.MTU() < header.IPv6MinimumMTU)("icmp: v6: %s: sent %d bytes to tun; err? %v", f.o, icmpPkt.Size(), werr)
 
 	return werr
 }
@@ -556,13 +556,18 @@ func isRouteTeardownErr(err tcpip.Error) bool {
 	}
 }
 
-func loge(err tcpip.Error) (f log.LogFn) {
+func loge(err tcpip.Error) log.LogFn {
+	return logeFor(err, false)
+}
+
+func logeFor(err tcpip.Error, invalidMTU bool) log.LogFn {
 	if err == nil {
 		return log.V
 	}
 	// Avoid error-level spam when an in-flight ICMP reply or error races with
-	// route invalidation during network teardown.
-	if isRouteTeardownErr(err) {
+	// route invalidation during network teardown, unless the IPv6 route MTU is
+	// below IPv6MinimumMTU (gVisor also returns ErrInvalidEndpointState then).
+	if !invalidMTU && isRouteTeardownErr(err) {
 		return log.D
 	}
 	return log.E
