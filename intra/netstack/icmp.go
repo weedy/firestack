@@ -276,7 +276,7 @@ func (f *icmpForwarder) reply6(id stack.TransportEndpointID, pkt *stack.PacketBu
 				TOS:      replyclass,
 			}, replyPkt)
 		}
-		loge(err)("icmp: v6: %s: wrote reply to tun; err? %v", f.o, err)
+		logeFor(err, route.MTU() < header.IPv6MinimumMTU)("icmp: v6: %s: wrote reply to tun; err? %v", f.o, err)
 	})
 
 	return true
@@ -396,9 +396,6 @@ func (f *icmpForwarder) icmpErr4(pkt *stack.PacketBuffer, icmpType header.ICMPv4
 		ReserveHeaderBytes: int(route.MaxHeaderLength()) + header.ICMPv4MinimumSize,
 		Payload:            payload,
 	})
-	// WriteHeaderIncludedPacket consumes one reference; IncRef keeps
-	// the deferred DecRef safe.
-	icmpPkt.IncRef()
 	defer icmpPkt.DecRef()
 
 	icmpPkt.TransportProtocolNumber = header.ICMPv4ProtocolNumber
@@ -409,7 +406,11 @@ func (f *icmpForwarder) icmpErr4(pkt *stack.PacketBuffer, icmpType header.ICMPv4
 	icmpHdr.SetPointer(pointer)
 	icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, icmpPkt.Data().Checksum()))
 
-	werr := route.WriteHeaderIncludedPacket(icmpPkt)
+	werr := route.WritePacket(stack.NetworkHeaderParams{
+		Protocol: header.ICMPv4ProtocolNumber,
+		TTL:      route.DefaultTTL(),
+		TOS:      stack.DefaultTOS,
+	}, icmpPkt)
 
 	loge(werr)("icmp: v4: %s: sent %d bytes to tun; err? %v", f.o, icmpPkt.Size(), werr)
 
@@ -519,9 +520,6 @@ func (f *icmpForwarder) icmpErr6(id stack.TransportEndpointID, pkt *stack.Packet
 		Payload:            payload,
 	})
 	icmpPkt.TransportProtocolNumber = header.ICMPv6ProtocolNumber
-	// WriteHeaderIncludedPacket consumes one reference; IncRef keeps
-	// the deferred DecRef safe.
-	icmpPkt.IncRef()
 	defer icmpPkt.DecRef()
 
 	icmpHdr := header.ICMPv6(icmpPkt.TransportHeader().Push(header.ICMPv6DstUnreachableMinimumSize))
@@ -532,25 +530,49 @@ func (f *icmpForwarder) icmpErr6(id stack.TransportEndpointID, pkt *stack.Packet
 	pktData := icmpPkt.Data()
 	icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
 		Header:      icmpHdr,
-		Src:         id.LocalAddress,
-		Dst:         id.RemoteAddress,
+		Src:         route.LocalAddress(),
+		Dst:         route.RemoteAddress(),
 		PayloadCsum: pktData.Checksum(),
 		PayloadLen:  pktData.Size(),
 	}))
 
-	werr := route.WriteHeaderIncludedPacket(icmpPkt)
+	werr := route.WritePacket(stack.NetworkHeaderParams{
+		Protocol: header.ICMPv6ProtocolNumber,
+		TTL:      route.DefaultTTL(),
+		TOS:      stack.DefaultTOS,
+	}, icmpPkt)
 
-	loge(werr)("icmp: v6: %s: sent %d bytes to tun; err? %v", f.o, icmpPkt.Size(), werr)
+	logeFor(werr, route.MTU() < header.IPv6MinimumMTU)("icmp: v6: %s: sent %d bytes to tun; err? %v", f.o, icmpPkt.Size(), werr)
 
 	return werr
 }
 
-func loge(err tcpip.Error) (f log.LogFn) {
-	f = log.E
-	if err == nil {
-		f = log.V
+// isRouteTeardownErr reports gVisor route errors expected during net_change
+// teardown (disabled NIC or removed/expired local address endpoint).
+func isRouteTeardownErr(err tcpip.Error) bool {
+	switch err.(type) {
+	case *tcpip.ErrInvalidEndpointState:
+		return true
+	default:
+		return false
 	}
-	return
+}
+
+func loge(err tcpip.Error) log.LogFn {
+	return logeFor(err, false)
+}
+
+func logeFor(err tcpip.Error, invalidMTU bool) log.LogFn {
+	if err == nil {
+		return log.V
+	}
+	// Avoid error-level spam when an in-flight ICMP reply or error races with
+	// route invalidation during network teardown, unless the IPv6 route MTU is
+	// below IPv6MinimumMTU (gVisor also returns ErrInvalidEndpointState then).
+	if !invalidMTU && isRouteTeardownErr(err) {
+		return log.D
+	}
+	return log.E
 }
 
 func l4l7(pkt *stack.PacketBuffer, sz uint32) ([]byte, error) {
