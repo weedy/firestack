@@ -123,7 +123,7 @@ func newBaseHandler(pctx context.Context, proto string, r dnsx.Resolver, px ipn.
 // to is the local address, from is the remote address.
 func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 	blockmode := settings.BlockMode.Load()
-	fm = optionsBlock
+	fm = copyMark(optionsBlock)
 	// BlockModeNone returns false, BlockModeSink returns true
 	if blockmode == settings.BlockModeSink {
 		return // blocks everything
@@ -138,7 +138,7 @@ func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 	}, onInFlowTimeout)
 
 	if !ok || fm == nil {
-		fm = optionsBlock // fail-safe: block everything
+		fm = copyMark(optionsBlock) // fail-safe: block everything
 		log.E("com: %s: inFlow: timeout %v <= %v", h.proto, to, from)
 		return
 	}
@@ -149,12 +149,12 @@ func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 // onFlow calls listener.Flow to determine egress rules and routes; thread-safe.
 func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidAlg bool, ips, doms string) {
 	blockmode := settings.BlockMode.Load()
-	fm = optionsBlock
+	fm = copyMark(optionsBlock)
 	// BlockModeNone returns false, BlockModeSink returns true
 	if blockmode == settings.BlockModeSink {
 		return // blocks
 	} else if blockmode == settings.BlockModeNone {
-		fm = optionsExit
+		fm = copyMark(optionsExit)
 	} // else: BlockModeFilter|BlockModeFilterProc
 
 	// Implicit: BlockModeFilter or BlockModeFilterProc
@@ -240,12 +240,36 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 		} // else: either no known transport or preflow failed
 
 		if !hasPre || !hasNewIPs {
-			log.E4(cid, "com: %s: onFlow: %s alg, preflow? %t, ips? %t for %s; pre: %v; block!",
-				h.proto, cid, hasPre, hasNewIPs, doms, pre)
+			act := "block!"
+			if fm.PIDCSV != ipn.Block {
+				act = "exit!"
+			}
+			log.E4(cid, "com: %s: onFlow: %s alg, preflow? %t, ips? %t for %s; pre: %v; %s",
+				h.proto, cid, hasPre, hasNewIPs, doms, pre, act)
 			// either optionsBase (BlockModeNone) or optionsBlock
-			return fm, undidAlg, "", ""
+			return fm, undidAlg, "", doms
 		} // else: if we've got target and/or old ips, dial them
 	} else {
+		if !undidAlg {
+			var gw dnsx.Gateway
+			if h.resolver != nil {
+				gw = h.resolver.Gateway()
+			}
+			algActive := gw != nil && gw.Translating()
+			// Only match the dedicated IPv6 ALG prefix here; uncached literal
+			// IPv4 CGNAT (100.64.0.0/10) destinations may be legitimate traffic
+			// even when ALG translation is active, so let them reach listener.Flow.
+			if dnsx.IsAlgIP(target.Addr(), false) {
+				act := "block!"
+				if fm.PIDCSV != ipn.Block {
+					act = "exit!"
+				}
+				log.W4(cid, "com: %s: onFlow: %s orphan alg ip %s (algActive? %t) for %s => %s; %s",
+					h.proto, cid, target.Addr(), algActive, src, dst, act)
+				// Respect BlockModeNone (fm == copyMark(optionsExit)) and avoid returning shared optionsBlock.
+				return fm, true, "", ""
+			}
+		}
 		if log.Debug {
 			log.D4(cid, "com: %s: onFlow: %s noalg? %t or hasips? %t for %s => %s; preuid %s",
 				h.proto, cid, !undidAlg, hasOldIPs, src, dst, preuid)
@@ -266,29 +290,33 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 
 	if fm == nil || !ok { // zeroListener returns nil
 		log.W4(cid, "com: %s: onFlow: %s empty res or on flow timeout %t; block!", h.proto, cid, ok)
-		fm = optionsBlock
-	} else if len(fm.PIDCSV) <= 0 {
-		fm.PIDCSV = ipn.Exit
-		if preuid == SELF_UID {
-			if loopback {
-				fm.PIDCSV = ipn.Base
-			} else if h.prox.AutoActive() {
-				fm.PIDCSV = ipn.Auto
+		fm = copyMark(optionsBlock)
+	} else {
+		if len(fm.PIDCSV) <= 0 {
+			fm = copyMark(fm)
+			fm.PIDCSV = ipn.Exit
+			if preuid == SELF_UID {
+				if loopback {
+					fm.PIDCSV = ipn.Base
+				} else if h.prox.AutoActive() {
+					fm.PIDCSV = ipn.Auto
+				}
 			}
+			log.E4(cid, "com: %s: onFlow: %s missing proxyid for preuid %s (%s => %s) from kt (alg: %v + %v); %s!",
+				h.proto, fm.CID, preuid, src, dst, ips, doms, fm.PIDCSV)
 		}
-		log.E4(cid, "com: %s: onFlow: %s missing proxyid for preuid %s (%s => %s) from kt (alg: %v + %v); %s!",
-			h.proto, fm.CID, preuid, src, dst, ips, doms, fm.PIDCSV)
-	}
-	// in loopback mode, user may have setup SELF_UID to be routed out via remote proxies.
-	// in other cases, routing Rethink via remote proxies is probably a bug.
-	if !loopback && preuid == SELF_UID && !ipn.IsAnyLocalProxy(strings.Split(fm.PIDCSV, ",")...) {
-		egress := ipn.Exit
-		if h.resolver.IsDnsAddrPort(target) {
-			egress = ipn.Base // see: udp.go:dnsOverride
+		// in loopback mode, user may have setup SELF_UID to be routed out via remote proxies.
+		// in other cases, routing Rethink via remote proxies is probably a bug.
+		if !loopback && preuid == SELF_UID && !ipn.IsAnyLocalProxy(strings.Split(fm.PIDCSV, ",")...) {
+			egress := ipn.Exit
+			if h.resolver.IsDnsAddrPort(target) {
+				egress = ipn.Base // see: udp.go:dnsOverride
+			}
+			log.W4(cid, "com: %s: onFlow: %s preflow: preuid %s (%s => %s) is rethink (loopback? %t)! override %s to %s!",
+				h.proto, fm.CID, preuid, src, dst, loopback, fm.PIDCSV, egress)
+			fm = copyMark(fm)
+			fm.PIDCSV = egress
 		}
-		log.W4(cid, "com: %s: onFlow: %s preflow: preuid %s (%s => %s) is rethink (loopback? %t)! override %s to %s!",
-			h.proto, fm.CID, preuid, src, dst, loopback, fm.PIDCSV, egress)
-		fm.PIDCSV = egress
 	}
 
 	return
@@ -924,6 +952,16 @@ func (h *baseHandler) judge(decision *Mark, aux ...string) (cid, uid, fid string
 	return
 }
 
+// copyMark returns a shallow copy of m so package-level sentinels
+// (optionsBlock, optionsExit) and caller-owned Marks are never mutated in place.
+func copyMark(m *Mark) *Mark {
+	if m == nil {
+		return &Mark{PIDCSV: ipn.Block}
+	}
+	cp := *m
+	return &cp
+}
+
 // maybeReplaceDest replaces the target AddrPort with the IP in res, if res.IP is set and valid.
 func (h *baseHandler) maybeReplaceDest(res *Mark, target *netip.AddrPort) bool {
 	if res == nil || len(res.IP) <= 0 || target == nil {
@@ -998,7 +1036,7 @@ func looptrackerKey(smm *FlowSummary) string {
 }
 
 func extendc(c net.Conn, r time.Duration, w time.Duration) {
-	if c != nil {
+	if c != nil && core.IsNotNil(c) {
 		if r == w {
 			extend(c, r)
 		} else {
@@ -1010,7 +1048,7 @@ func extendc(c net.Conn, r time.Duration, w time.Duration) {
 
 func extend(c core.MinConn, t time.Duration) {
 	if c != nil && core.IsNotNil(c) {
-		if t.Milliseconds() <= 0 {
+		if t <= 0 {
 			_ = c.SetDeadline(time.Time{})
 		} else {
 			_ = c.SetDeadline(time.Now().Add(t))
@@ -1020,8 +1058,8 @@ func extend(c core.MinConn, t time.Duration) {
 
 func extendr(c core.MinConn, t time.Duration) {
 	if c != nil && core.IsNotNil(c) {
-		if t.Milliseconds() <= 0 {
-			_ = c.SetDeadline(time.Time{})
+		if t <= 0 {
+			_ = c.SetReadDeadline(time.Time{})
 		} else {
 			_ = c.SetReadDeadline(time.Now().Add(t))
 		}
@@ -1030,8 +1068,8 @@ func extendr(c core.MinConn, t time.Duration) {
 
 func extendw(c core.MinConn, t time.Duration) {
 	if c != nil && core.IsNotNil(c) {
-		if t.Milliseconds() <= 0 {
-			_ = c.SetDeadline(time.Time{})
+		if t <= 0 {
+			_ = c.SetWriteDeadline(time.Time{})
 		} else {
 			_ = c.SetWriteDeadline(time.Now().Add(t))
 		}
