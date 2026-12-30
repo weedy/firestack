@@ -46,6 +46,11 @@ type registeredserver struct {
 	stamp stamps.ServerStamp
 }
 
+type trackedConn struct {
+	pid string
+	hdl uint64
+}
+
 type server struct {
 	ctx                context.Context
 	done               context.CancelFunc
@@ -73,12 +78,12 @@ type server struct {
 
 	status atomic.Int32 // status of the last query
 
-	// tracks the last dialed proxy/relay handle so dialer changes tear down stale conns
-	lastDialer atomic.Uint64
-
-	// tracks active in-flight UDP/TCP conns so Refresh/Stop/dialer change close them promptly
-	connsMu sync.Mutex
-	conns   map[net.Conn]struct{}
+	// tracks the last dialed handle per proxy ID and active in-flight UDP/TCP conns
+	// so dialer changes tear down only stale conns for that (pid, prevHdl) without
+	// thrashing sibling conns for other proxies on a shared DNSCrypt server.
+	connsMu     sync.Mutex
+	lastDialers map[string]uint64
+	conns       map[net.Conn]trackedConn
 }
 
 var (
@@ -468,9 +473,50 @@ func (s *server) closed() bool {
 	return false
 }
 
-// trackConn registers an active in-flight connection on s so Refresh/Stop or a
-// dialer change can close it immediately instead of waiting for its 8s deadline.
-func (s *server) trackConn(c net.Conn) bool {
+// setDialerHandle records the latest dialer handle for pid and closes any
+// tracked in-flight conns previously opened on a stale handle for that same pid.
+// Sibling conns belonging to other proxy IDs on this shared server are left intact.
+func (s *server) setDialerHandle(pid string, hdl uint64) {
+	if s == nil || hdl == 0 {
+		return
+	}
+	s.connsMu.Lock()
+	if s.lastDialers == nil {
+		s.lastDialers = make(map[string]uint64)
+	}
+	prev := s.lastDialers[pid]
+	s.lastDialers[pid] = hdl
+	var toClose []net.Conn
+	if prev != 0 && prev != hdl && len(s.conns) > 0 {
+		for c, tc := range s.conns {
+			if tc.pid == pid && tc.hdl != hdl {
+				toClose = append(toClose, c)
+				delete(s.conns, c)
+			}
+		}
+	}
+	s.connsMu.Unlock()
+
+	for _, c := range toClose {
+		clos(c)
+	}
+}
+
+// isDialerStale reports whether pid's current dialer handle has changed since hdl.
+func (s *server) isDialerStale(pid string, hdl uint64) bool {
+	if s == nil || hdl == 0 {
+		return false
+	}
+	s.connsMu.Lock()
+	cur := s.lastDialers[pid]
+	s.connsMu.Unlock()
+	return cur != hdl
+}
+
+// trackConn registers an active in-flight connection opened on (pid, hdl) so
+// Refresh/Stop or a dialer change for pid can close it immediately. Returns false
+// if s is closed or pid's dialer handle changed mid-dial.
+func (s *server) trackConn(c net.Conn, pid string, hdl uint64) bool {
 	if s == nil || c == nil || core.IsNil(c) {
 		return false
 	}
@@ -482,10 +528,13 @@ func (s *server) trackConn(c net.Conn) bool {
 	if s.closed() {
 		return false
 	}
-	if s.conns == nil {
-		s.conns = make(map[net.Conn]struct{})
+	if hdl != 0 && s.lastDialers[pid] != hdl {
+		return false
 	}
-	s.conns[c] = struct{}{}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]trackedConn)
+	}
+	s.conns[c] = trackedConn{pid: pid, hdl: hdl}
 	return true
 }
 
@@ -577,27 +626,27 @@ func (s *server) Stop() error {
 	return nil
 }
 
-func (s *server) dialudp(pid string, addr *net.UDPAddr) (net.Conn, error) {
+func (s *server) dialudp(pid string, addr *net.UDPAddr) (net.Conn, uint64, error) {
 	userelay := s.GetRelay() != nil
 	useproxy := len(pid) != 0 // pid == dnsx.NetNoProxy => ipn.Base
 	if userelay || useproxy {
 		return s.dialpx(pid, "udp", addr.String())
 	}
-	return nil, dnsx.ErrNoProxyProvider
+	return nil, 0, dnsx.ErrNoProxyProvider
 }
 
-func (s *server) dialtcp(pid string, addr *net.TCPAddr) (net.Conn, error) {
+func (s *server) dialtcp(pid string, addr *net.TCPAddr) (net.Conn, uint64, error) {
 	userelay := s.GetRelay() != nil
 	useproxy := len(pid) != 0 // pid == dnsx.NetNoProxy => ipn.Base
 	if userelay || useproxy {
 		return s.dialpx(pid, "tcp", addr.String())
 	}
-	return nil, dnsx.ErrNoProxyProvider
+	return nil, 0, dnsx.ErrNoProxyProvider
 }
 
-func (s *server) dialpx(pid, proto string, addr string) (net.Conn, error) {
+func (s *server) dialpx(pid, proto string, addr string) (net.Conn, uint64, error) {
 	if s.closed() {
-		return nil, errServerStopped
+		return nil, 0, errServerStopped
 	}
 	var px ipn.Proxy
 	if relay := s.getRelay(); relay != nil {
@@ -605,32 +654,31 @@ func (s *server) dialpx(pid, proto string, addr string) (net.Conn, error) {
 	} else {
 		pxs := s.proxies
 		if pxs == nil || core.IsNil(pxs) {
-			return nil, dnsx.ErrNoProxyProvider
+			return nil, 0, dnsx.ErrNoProxyProvider
 		}
 		var err error
 		px, err = pxs.ProxyFor(pid)
 		if err != nil || px == nil || core.IsNil(px) {
-			return nil, core.OneErr(err, dnsx.ErrNoProxyProvider)
+			return nil, 0, core.OneErr(err, dnsx.ErrNoProxyProvider)
 		}
 	}
 	// Fail fast instead of dialing a paused or stopped proxy/relay.
 	switch px.Status() {
 	case ipn.TPU:
-		return nil, errServerPaused
+		return nil, 0, errServerPaused
 	case ipn.END:
-		return nil, errServerStopped
+		return nil, 0, errServerStopped
 	}
 	d := px.Dialer()
 	if d == nil || core.IsNil(d) {
-		return nil, dnsx.ErrNoProxyProvider
+		return nil, 0, dnsx.ErrNoProxyProvider
 	}
-	// Close any in-flight conns opened on a previous dialer/proxy handle.
+	// Close only in-flight conns opened on a previous dialer handle for this same pid.
 	hdl := px.Handle()
-	if prev := s.lastDialer.Swap(hdl); prev != 0 && prev != hdl {
-		s.closeConns()
-	}
+	s.setDialerHandle(pid, hdl)
 	// addr is always ip:port; hence protect.dialers are not needed
-	return d.Dial(proto, addr)
+	c, err := d.Dial(proto, addr)
+	return c, hdl, err
 }
 
 // TODO: choose proxy w/ proto "tcp" or "udp"

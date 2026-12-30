@@ -103,14 +103,14 @@ func udpExchange(pid string, serverInfo *server, relayAddrs *[]net.UDPAddr, shar
 		}
 	}
 
-	pc, err := serverInfo.dialudp(pid, &upstreamAddr)
+	pc, dialerHdl, err := serverInfo.dialudp(pid, &upstreamAddr)
 	pcnil := pc == nil || core.IsNil(pc)
 	if err != nil || pcnil { // nilaway: tx.socks5 returns nil conn even if err == nil
 		err = core.OneErr(err, errNoConn)
 		log.E("dnscrypt: udp: dialing %s; hasConn? %s(%t); err: %v", serverInfo, pid, pcnil, err)
 		return
 	}
-	if !serverInfo.trackConn(pc) {
+	if !serverInfo.trackConn(pc, pid, dialerHdl) {
 		clos(pc)
 		err = errConnClosed
 		return
@@ -119,7 +119,6 @@ func udpExchange(pid string, serverInfo *server, relayAddrs *[]net.UDPAddr, shar
 		serverInfo.untrackConn(pc)
 		clos(pc)
 	}()
-	dialerHdl := serverInfo.lastDialer.Load()
 	if err = pc.SetDeadline(time.Now().Add(timeout8s)); err != nil {
 		return
 	}
@@ -134,7 +133,7 @@ func udpExchange(pid string, serverInfo *server, relayAddrs *[]net.UDPAddr, shar
 		core.Recycle(bptr)
 	}()
 	for tries := maxudptries; tries > 0; tries-- {
-		if serverInfo.closed() || (dialerHdl != 0 && serverInfo.lastDialer.Load() != dialerHdl) {
+		if serverInfo.closed() || serverInfo.isDialerStale(pid, dialerHdl) {
 			err = core.OneErr(err, errConnClosed)
 			return
 		}
@@ -149,7 +148,7 @@ func udpExchange(pid string, serverInfo *server, relayAddrs *[]net.UDPAddr, shar
 			break
 		}
 		// Do not retry on a socket torn down by Refresh/Stop or a dialer switch.
-		if serverInfo.closed() || errors.Is(err, net.ErrClosed) || (dialerHdl != 0 && serverInfo.lastDialer.Load() != dialerHdl) {
+		if serverInfo.closed() || errors.Is(err, net.ErrClosed) || serverInfo.isDialerStale(pid, dialerHdl) {
 			log.D("dnscrypt: udp: [%s] read aborted (conn closed/stale); [%v]", serverInfo.Name, err)
 			break
 		}
@@ -175,14 +174,14 @@ func tcpExchange(pid string, serverInfo *server, relayAddrs *[]net.TCPAddr, shar
 		}
 	}
 
-	pc, err := serverInfo.dialtcp(pid, &upstreamAddr)
+	pc, dialerHdl, err := serverInfo.dialtcp(pid, &upstreamAddr)
 	pcnil := pc == nil || core.IsNil(pc)
 	if err != nil || pcnil { // nilaway: tx.socks5 returns nil conn even if err == nil
 		err = core.OneErr(err, errNoConn)
 		log.E("dnscrypt: tcp: dialing %s; hasConn? %s(%t); err: %v", serverInfo, pid, pcnil, err)
 		return
 	}
-	if !serverInfo.trackConn(pc) {
+	if !serverInfo.trackConn(pc, pid, dialerHdl) {
 		clos(pc)
 		err = errConnClosed
 		return
@@ -193,6 +192,10 @@ func tcpExchange(pid string, serverInfo *server, relayAddrs *[]net.TCPAddr, shar
 	}()
 	if err = pc.SetDeadline(time.Now().Add(timeout8s)); err != nil {
 		log.E("dnscrypt: tcp: err deadline: %v", err)
+		return
+	}
+	if serverInfo.closed() || serverInfo.isDialerStale(pid, dialerHdl) {
+		err = errConnClosed
 		return
 	}
 	if userelay {

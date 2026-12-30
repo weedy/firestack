@@ -97,15 +97,22 @@ func (d *mockDialer) Dial(network, addr string) (protect.Conn, error) {
 type mockProxy struct {
 	ipn.Proxy
 	id     string
-	hdl    uint64
+	hdl    atomic.Uint64
 	status atomic.Int32
 	dialer *mockDialer
 }
 
 func (p *mockProxy) ID() string            { return p.id }
-func (p *mockProxy) Handle() uint64        { return p.hdl }
+func (p *mockProxy) Handle() uint64        { return p.hdl.Load() }
 func (p *mockProxy) Status() int32         { return p.status.Load() }
 func (p *mockProxy) Dialer() protect.RDialer { return p.dialer }
+
+func newMockProxy(id string, hdl uint64, status int32, d *mockDialer) *mockProxy {
+	p := &mockProxy{id: id, dialer: d}
+	p.hdl.Store(hdl)
+	p.status.Store(status)
+	return p
+}
 
 type mockProxyProvider struct {
 	ipn.ProxyProvider
@@ -152,16 +159,14 @@ func TestResolveSkipsPausedProxyAndFallsBack(t *testing.T) {
 	defer cancel()
 
 	wgDialer := &mockDialer{}
-	wg1 := &mockProxy{id: "wg1", hdl: 101, dialer: wgDialer}
-	wg1.status.Store(ipn.TPU)
+	wg1 := newMockProxy("wg1", 101, ipn.TPU, wgDialer)
 
 	baseDialer := &mockDialer{
 		dialFn: func(_, _ string) (net.Conn, error) {
 			return nil, errors.New("reached base")
 		},
 	}
-	base := &mockProxy{id: ipn.Base, hdl: 102, dialer: baseDialer}
-	base.status.Store(ipn.TOK)
+	base := newMockProxy(ipn.Base, 102, ipn.TOK, baseDialer)
 
 	pp := &mockProxyProvider{
 		proxies: map[string]*mockProxy{
@@ -205,23 +210,26 @@ func TestDialPxRejectsPausedProxyAndClosesStaleConnOnDialerChange(t *testing.T) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	staleConn := newMockConn(true)
+	wgConn1 := newMockConn(true)
+	wgConn2 := newMockConn(true)
+	var wgDialCount atomic.Int32
 	wgDialer := &mockDialer{
 		dialFn: func(_, _ string) (net.Conn, error) {
-			return staleConn, nil
+			if wgDialCount.Add(1) == 1 {
+				return wgConn1, nil
+			}
+			return wgConn2, nil
 		},
 	}
-	wg1 := &mockProxy{id: "wg1", hdl: 101, dialer: wgDialer}
-	wg1.status.Store(ipn.TOK)
+	wg1 := newMockProxy("wg1", 101, ipn.TOK, wgDialer)
 
-	baseConn := newMockConn(false)
+	baseConn := newMockConn(true)
 	baseDialer := &mockDialer{
 		dialFn: func(_, _ string) (net.Conn, error) {
 			return baseConn, nil
 		},
 	}
-	base := &mockProxy{id: ipn.Base, hdl: 102, dialer: baseDialer}
-	base.status.Store(ipn.TOK)
+	base := newMockProxy(ipn.Base, 102, ipn.TOK, baseDialer)
 
 	pp := &mockProxyProvider{
 		proxies: map[string]*mockProxy{
@@ -232,30 +240,116 @@ func TestDialPxRejectsPausedProxyAndClosesStaleConnOnDialerChange(t *testing.T) 
 	si, sdone := newTestServer(ctx, pp)
 	defer sdone()
 
-	// Open & track a conn via wg1.
-	c1, err := si.dialpx("wg1", "udp", "127.0.0.1:8443")
+	// Open & track a conn via wg1 (hdl=101).
+	c1, hdl1, err := si.dialpx("wg1", "udp", "127.0.0.1:8443")
 	if err != nil {
 		t.Fatalf("dialpx wg1 err: %v", err)
 	}
-	if !si.trackConn(c1) {
-		t.Fatalf("trackConn failed")
+	if !si.trackConn(c1, "wg1", hdl1) {
+		t.Fatalf("trackConn wg1 failed")
 	}
 
 	// Pausing wg1 makes dialpx fail fast without dialing.
 	wg1.status.Store(ipn.TPU)
-	if _, err := si.dialpx("wg1", "udp", "127.0.0.1:8443"); !errors.Is(err, errServerPaused) {
+	if _, _, err := si.dialpx("wg1", "udp", "127.0.0.1:8443"); !errors.Is(err, errServerPaused) {
 		t.Fatalf("dialpx paused err = %v, want %v", err, errServerPaused)
 	}
 	if wgDialer.dials.Load() != 1 {
 		t.Fatalf("paused dialpx invoked dialer %d times, want 1", wgDialer.dials.Load())
 	}
 
-	// Switching dialer handle to Base must immediately close the stale conn from wg1.
-	if _, err := si.dialpx(ipn.Base, "udp", "127.0.0.1:8443"); err != nil {
+	// Alternating query on a different proxy (Base, hdl=102) MUST NOT close wg1's live conn.
+	cBase, hdlBase, err := si.dialpx(ipn.Base, "udp", "127.0.0.1:8443")
+	if err != nil {
 		t.Fatalf("dialpx base err: %v", err)
 	}
+	if !si.trackConn(cBase, ipn.Base, hdlBase) {
+		t.Fatalf("trackConn base failed")
+	}
+	if wgConn1.isClosed() {
+		t.Fatalf("dialing Base thrashed/closed live conn belonging to wg1")
+	}
+
+	// Rotating wg1's handle (101 -> 103) closes ONLY wg1's stale conn and leaves Base open.
+	wg1.status.Store(ipn.TOK)
+	wg1.hdl.Store(103)
+	if _, _, err := si.dialpx("wg1", "udp", "127.0.0.1:8443"); err != nil {
+		t.Fatalf("dialpx wg1 rotated err: %v", err)
+	}
+	if !wgConn1.isClosed() {
+		t.Fatalf("expected stale wg1 conn (hdl=101) to be closed when wg1 rotated to hdl=103")
+	}
+	if baseConn.isClosed() {
+		t.Fatalf("rotating wg1 handle must not close live Base conn")
+	}
+}
+
+func TestMidDialHandleChangeRejectsStaleConnWithoutRetry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	staleConn := newMockConn(false)
+	freshConn := newMockConn(true)
+	var dialSeq atomic.Int32
+	wgDialer := &mockDialer{
+		dialFn: func(_, _ string) (net.Conn, error) {
+			if dialSeq.Add(1) == 1 {
+				close(dialStarted)
+				<-releaseDial
+				return staleConn, nil
+			}
+			return freshConn, nil
+		},
+	}
+	wg1 := newMockProxy("wg1", 301, ipn.TOK, wgDialer)
+
+	pp := &mockProxyProvider{
+		proxies: map[string]*mockProxy{
+			"wg1": wg1,
+		},
+	}
+	si, sdone := newTestServer(ctx, pp)
+	defer sdone()
+
+	errCh := make(chan error, 1)
+	go func() {
+		var key [32]byte
+		_, _, err := udpExchange("wg1", si, nil, &key, []byte("ping"), make([]byte, 12))
+		errCh <- err
+	}()
+
+	<-dialStarted
+	// Rotate wg1's handle mid-dial and record it via a concurrent dialpx.
+	wg1.hdl.Store(302)
+	c2, hdl2, err := si.dialpx("wg1", "udp", "127.0.0.1:8443")
+	if err != nil {
+		t.Fatalf("concurrent dialpx err: %v", err)
+	}
+	if !si.trackConn(c2, "wg1", hdl2) {
+		t.Fatalf("trackConn for fresh handle 302 failed")
+	}
+	close(releaseDial)
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, errConnClosed) {
+			t.Fatalf("udpExchange stale mid-dial err = %v, want %v", err, errConnClosed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("udpExchange hung on mid-dial handle rotation")
+	}
+
 	if !staleConn.isClosed() {
-		t.Fatalf("expected stale conn from previous dialer to be closed on dialer switch")
+		t.Fatalf("expected stale mid-dial conn to be closed immediately")
+	}
+	if staleConn.writes.Load() != 0 || staleConn.reads.Load() != 0 {
+		t.Fatalf("stale mid-dial conn must not be written/read (writes=%d reads=%d)",
+			staleConn.writes.Load(), staleConn.reads.Load())
+	}
+	if freshConn.isClosed() {
+		t.Fatalf("fresh conn on handle 302 must remain open")
 	}
 }
 
@@ -269,8 +363,7 @@ func TestRefreshClosesInFlightStaleUDPConnWithoutRetry(t *testing.T) {
 			return inFlight, nil
 		},
 	}
-	base := &mockProxy{id: ipn.Base, hdl: 201, dialer: baseDialer}
-	base.status.Store(ipn.TOK)
+	base := newMockProxy(ipn.Base, 201, ipn.TOK, baseDialer)
 
 	pp := &mockProxyProvider{
 		proxies: map[string]*mockProxy{

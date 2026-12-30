@@ -270,6 +270,24 @@ func (h *tcpHandler) trackExitNat64(cid string, c net.Conn) {
 	h.nat64mu.Unlock()
 }
 
+// trackExitNat64Checked registers dst and immediately re-checks whether the underlay
+// L3 transitioned away from IPv6 since protoSnap (covering the Dial/handshake race).
+// On stale transition it untracks and closes dst and returns a non-nil error.
+func (h *tcpHandler) trackExitNat64Checked(cid string, dst net.Conn, protoSnap string) error {
+	h.trackExitNat64(cid, dst)
+	nextProto := dialers.IPChanges().Load()
+	if nextProto == protoSnap || dialers.Use6() {
+		return nil
+	}
+	ptmode := settings.PtMode.Load()
+	if ptmode == settings.PtModeForce || ptmode == settings.PtModeForce46 {
+		return nil
+	}
+	h.untrackExitNat64(cid)
+	clos(dst)
+	return log.WE4(cid, "tcp: %s aborting stale nat64 conn after L3 change (%s => %s)", cid, protoSnap, nextProto)
+}
+
 func (h *tcpHandler) untrackExitNat64(cid string) {
 	if h == nil || len(cid) == 0 {
 		return
@@ -687,6 +705,7 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 	if core.IsNil(d) {
 		return cont, errTcpSetupConn
 	}
+	protoSnap := dialers.IPChanges().Load()
 	if bindAddr.IsValid() {
 		pc, err = d.DialBind("tcp", bindAddr.String(), targetstr)
 		dialbindOK = err == nil
@@ -733,15 +752,18 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 		return stop, synackerr
 	}
 
+	trackNat64 := smm.PID == ipn.Exit && isWellKnownNat64(target.Addr())
+	if trackNat64 {
+		if staleErr := h.trackExitNat64Checked(smm.ID, dst, protoSnap); staleErr != nil {
+			return stop, staleErr
+		}
+	}
+
 	h.loopAssoc(smm)
 
 	dstlocal := dst.LocalAddr()
 	if eim {
 		h.natAssoc(smm.PID, src, dstlocal)
-	}
-	trackNat64 := smm.PID == ipn.Exit && isWellKnownNat64(target.Addr())
-	if trackNat64 {
-		h.trackExitNat64(smm.ID, dst)
 	}
 	core.Go("tcp.forward."+smm.ID, func() {
 		if trackNat64 {

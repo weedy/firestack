@@ -427,6 +427,174 @@ func TestFlowOrderTcpAndIcmpStageOrdering(t *testing.T) {
 	})
 }
 
+type fakeProbeDialer struct {
+	fakeRoutingDialer
+	probeCalls atomic.Int32
+	lastProto  string
+	lastLocal  string
+}
+
+func (f *fakeProbeDialer) Probe(network, local string) (protect.PacketConn, error) {
+	f.probeCalls.Add(1)
+	f.lastProto = network
+	f.lastLocal = local
+	return nil, errors.New("stop after recording probe")
+}
+
+type fakeAlgGateway struct {
+	dnsx.Gateway
+	xFn func(maybeAlg netip.Addr, cid, uid string) ([]netip.Addr, bool)
+}
+
+func (g *fakeAlgGateway) X(maybeAlg netip.Addr, cid, uid string, _ ...string) ([]netip.Addr, bool) {
+	if g.xFn != nil {
+		return g.xFn(maybeAlg, cid, uid)
+	}
+	return nil, false
+}
+
+func (g *fakeAlgGateway) PTR(_ netip.Addr, _, _, _ string, _ bool) (string, bool) {
+	return "", false
+}
+
+func (g *fakeAlgGateway) RDNSBL(_ netip.Addr) string { return "" }
+
+type fakeGwIcmpResolver struct {
+	fakeRoutingResolver
+	gw dnsx.Gateway
+}
+
+func (f *fakeGwIcmpResolver) Gateway() dnsx.Gateway { return f.gw }
+
+func TestIcmpLocal464AndAlgNoLeak(t *testing.T) {
+	saveRoutingGlobals(t)
+	origBlock := settings.BlockMode.Load()
+	origLoop := settings.Loopingback.Load()
+	t.Cleanup(func() {
+		settings.BlockMode.Store(origBlock)
+		settings.Loopingback.Store(origLoop)
+	})
+
+	settings.PtMode.Store(settings.PtModeAuto)
+	settings.BlockMode.Store(settings.BlockModeFilter)
+	settings.Loopingback.Store(false)
+
+	src := netip.MustParseAddrPort("[fd66::1]:0")
+	local64 := netip.MustParseAddrPort("[64:ff9b:1:fffe::22a0:6f91]:0")
+	realV4 := netip.MustParseAddr("34.160.111.145")
+	realV4AP := netip.AddrPortFrom(realV4, 0)
+
+	t.Run("local464_ipv4_only_realips_fails_closed_without_leaking_target", func(t *testing.T) {
+		dialers.IPProtos(settings.IP4)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		d := &fakeProbeDialer{}
+		exitPx := &fakeRoutingProxy{id: ipn.Exit, dialer: d, router: &fakeFlowRouter{can4: true, can6: false}}
+		pp := &fakeFlowProxyProvider{
+			proxyToFn: func(_ string, _ netip.AddrPort, _, _ string, _ []string) (ipn.Proxy, error) {
+				return exitPx, nil
+			},
+		}
+		r := &fakeGwIcmpResolver{
+			gw: &fakeAlgGateway{
+				xFn: func(a netip.Addr, _, _ string) ([]netip.Addr, bool) {
+					return []netip.Addr{realV4}, false
+				},
+			},
+		}
+		r.isNat64Fn = func(id string, _ netip.Addr) bool {
+			return id == dnsx.Local464Resolver
+		}
+		l := &fakeRoutingIcmpListener{mark: &Mark{CID: "icmp-l464-v4only", PIDCSV: ipn.Exit}}
+		h := NewICMPHandler(ctx, r, pp, l).(*icmpHandler)
+
+		echoed := h.Ping([]byte{128, 0, 0, 0, 0, 0, 0, 0}, src, local64)
+		if echoed {
+			t.Fatalf("expected echoed=false for Local464 ICMPv6 with IPv4-only realips")
+		}
+		if len(pp.seenDsts) != 1 || pp.seenDsts[0] != realV4AP {
+			t.Fatalf("Stage 2 ProxyTo saw %v, want real candidate [%v]", pp.seenDsts, realV4AP)
+		}
+		if d.probeCalls.Load() != 0 {
+			t.Fatalf("expected 0 Probe calls (fail closed), got %d (proto=%s)", d.probeCalls.Load(), d.lastProto)
+		}
+	})
+
+	t.Run("alg_opposite_family_realips_fails_closed_without_leaking_target", func(t *testing.T) {
+		dialers.IPProtos(settings.IP4)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		alg6 := netip.MustParseAddrPort("[fd00::1234]:0")
+		d := &fakeProbeDialer{}
+		exitPx := &fakeRoutingProxy{id: ipn.Exit, dialer: d, router: &fakeFlowRouter{can4: true, can6: false}}
+		pp := &fakeFlowProxyProvider{
+			proxyToFn: func(_ string, _ netip.AddrPort, _, _ string, _ []string) (ipn.Proxy, error) {
+				return exitPx, nil
+			},
+		}
+		r := &fakeGwIcmpResolver{
+			gw: &fakeAlgGateway{
+				xFn: func(_ netip.Addr, _, _ string) ([]netip.Addr, bool) {
+					return []netip.Addr{realV4}, true
+				},
+			},
+		}
+		l := &fakeRoutingIcmpListener{mark: &Mark{CID: "icmp-alg-opp", PIDCSV: ipn.Exit}}
+		h := NewICMPHandler(ctx, r, pp, l).(*icmpHandler)
+
+		echoed := h.Ping([]byte{128, 0, 0, 0, 0, 0, 0, 0}, src, alg6)
+		if echoed {
+			t.Fatalf("expected echoed=false for ALG ICMPv6 with IPv4-only realips")
+		}
+		if len(pp.seenDsts) != 1 || pp.seenDsts[0] != realV4AP {
+			t.Fatalf("Stage 2 ProxyTo saw %v, want real candidate [%v]", pp.seenDsts, realV4AP)
+		}
+		if d.probeCalls.Load() != 0 {
+			t.Fatalf("expected 0 Probe calls (fail closed), got %d", d.probeCalls.Load())
+		}
+	})
+
+	t.Run("local464_exit_on_ip6_underlay_uses_x46_target", func(t *testing.T) {
+		dialers.IPProtos(settings.IP6)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		d := &fakeProbeDialer{}
+		exitPx := &fakeRoutingProxy{id: ipn.Exit, dialer: d, router: &fakeFlowRouter{can4: true, can6: true}}
+		pp := &fakeFlowProxyProvider{
+			proxyToFn: func(_ string, _ netip.AddrPort, _, _ string, _ []string) (ipn.Proxy, error) {
+				return exitPx, nil
+			},
+		}
+		r := &fakeGwIcmpResolver{
+			gw: &fakeAlgGateway{
+				xFn: func(_ netip.Addr, _, _ string) ([]netip.Addr, bool) {
+					return []netip.Addr{realV4}, false
+				},
+			},
+		}
+		r.isNat64Fn = func(id string, _ netip.Addr) bool {
+			return id == dnsx.Local464Resolver
+		}
+		l := &fakeRoutingIcmpListener{mark: &Mark{CID: "icmp-l464-x46", PIDCSV: ipn.Exit}}
+		h := NewICMPHandler(ctx, r, pp, l).(*icmpHandler)
+
+		_ = h.Ping([]byte{128, 0, 0, 0, 0, 0, 0, 0}, src, local64)
+		if len(pp.seenDsts) != 1 || pp.seenDsts[0] != realV4AP {
+			t.Fatalf("Stage 2 ProxyTo saw %v, want real candidate [%v]", pp.seenDsts, realV4AP)
+		}
+		if r.x46Calls.Load() == 0 {
+			t.Fatalf("expected Stage 3 X46 synthesis for Local464 Exit on IPv6 underlay")
+		}
+		if d.probeCalls.Load() != 1 || d.lastProto != "udp6" {
+			t.Fatalf("expected 1 udp6 Probe call on synthesized X46 target, got calls=%d proto=%s",
+				d.probeCalls.Load(), d.lastProto)
+		}
+	})
+}
+
 func TestExitNat64StaleTeardownAndSkip(t *testing.T) {
 	saveRoutingGlobals(t)
 	settings.PtMode.Store(settings.PtModeAuto)
@@ -494,5 +662,61 @@ func TestExitNat64StaleTeardownAndSkip(t *testing.T) {
 			t.Fatalf("expected 0 dial calls for stale 64:ff9b:: target on IPv4 underlay, got dial=%d bind=%d",
 				d.dialCalls.Load(), d.dialBindCalls.Load())
 		}
+	})
+
+	t.Run("trackExitNat64Checked_aborts_conn_when_l3_flips_during_dial", func(t *testing.T) {
+		dialers.IPProtos(settings.IP6)
+		settings.PtMode.Store(settings.PtModeAuto)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		h := NewTCPHandler(ctx, &fakeRoutingResolver{}, &fakeFlowProxyProvider{}, nooplistener).(*tcpHandler)
+		protoSnap := dialers.IPChanges().Load()
+		c := &fakeCloseConn{}
+
+		// Simulate L3 transition IP6 -> IP4 occurring during Dial/handshake before trackExitNat64.
+		dialers.IPProtos(settings.IP4)
+
+		err := h.trackExitNat64Checked("cid-race", c, protoSnap)
+		if err == nil {
+			t.Fatalf("expected error aborting stale nat64 conn after IP6->IP4 transition")
+		}
+		if !c.closed.Load() {
+			t.Fatalf("expected stale conn to be closed")
+		}
+		h.nat64mu.Lock()
+		_, stillTracked := h.exitNat64["cid-race"]
+		h.nat64mu.Unlock()
+		if stillTracked {
+			t.Fatalf("expected aborted conn to be untracked from exitNat64")
+		}
+
+		// Forced PtMode keeps the conn tracked.
+		dialers.IPProtos(settings.IP6)
+		protoSnap2 := dialers.IPChanges().Load()
+		settings.PtMode.Store(settings.PtModeForce46)
+		dialers.IPProtos(settings.IP4)
+		cForce := &fakeCloseConn{}
+		if err := h.trackExitNat64Checked("cid-force", cForce, protoSnap2); err != nil {
+			t.Fatalf("expected nil err under PtModeForce46, got %v", err)
+		}
+		if cForce.closed.Load() {
+			t.Fatalf("expected conn to stay open under PtModeForce46")
+		}
+		h.untrackExitNat64("cid-force")
+		settings.PtMode.Store(settings.PtModeAuto)
+
+		// Dual-stack transition IP6 -> IP46 (Use6() == true) keeps the conn open.
+		dialers.IPProtos(settings.IP6)
+		protoSnap3 := dialers.IPChanges().Load()
+		dialers.IPProtos(settings.IP46)
+		cDual := &fakeCloseConn{}
+		if err := h.trackExitNat64Checked("cid-dual", cDual, protoSnap3); err != nil {
+			t.Fatalf("expected nil err on IP6->IP46 (Use6()==true), got %v", err)
+		}
+		if cDual.closed.Load() {
+			t.Fatalf("expected conn to stay open on IP6->IP46")
+		}
+		h.untrackExitNat64("cid-dual")
 	})
 }

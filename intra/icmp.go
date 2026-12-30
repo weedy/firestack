@@ -94,11 +94,17 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	// Raw `msg` carries the ICMP version matching `origTarget`'s IP family (v4=type 8,
 	// v6=type 128). Pick a family-aligned canonical seed destination for ProxyTo.
 	origIs4 := origTarget.Addr().Unmap().Is4()
+	matchedSeed := false
 	for _, cand := range seedTargets {
 		if cand.Addr().Unmap().Is4() == origIs4 {
 			dst = cand
+			matchedSeed = true
 			break
 		}
+	}
+	if !matchedSeed && len(seedTargets) > 0 {
+		// Fall back to a real candidate so Local464/ALG targets never leak into ProxyTo.
+		dst = seedTargets[0]
 	}
 	// on Android, uid is always "unknown" for icmp
 	cid, uid, _, pids := h.judge(res)
@@ -168,17 +174,32 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	}
 
 	// Stage 3 (Proxy-scoped family filter & on-demand X46).
-	scoped, _, _ := h.filterTargetsForProxy(px, realips, target, undidAlg, targetIsLocalNat64, 1)
+	scoped, _, _ := h.filterTargetsForProxy(px, realips, target, undidAlg, targetIsLocalNat64, 0)
 	if len(scoped) <= 0 {
 		err = unix.ENETUNREACH
 		return false
 	}
-	dst = scoped[0]
 	// Keep `dst` family-aligned with `origTarget` because raw `msg` carries the
 	// ICMP version matching `origTarget`'s IP family (v4=type 8, v6=type 128).
-	// Fall back to `target` (not `origTarget`) so an accepted same-family Mark.IP
-	// override is preserved; opposite-family overrides were rejected above.
-	if dst.Addr().Unmap().Is4() != origIs4 {
+	matchedScoped := false
+	for _, cand := range scoped {
+		if cand.Addr().Unmap().Is4() == origIs4 {
+			dst = cand
+			matchedScoped = true
+			break
+		}
+	}
+	if !matchedScoped {
+		if targetIsLocalNat64 || undidAlg {
+			// Fail closed: never dial an internal Local464 or ALG target when no
+			// family-aligned real (or X46-translated) destination exists.
+			err = unix.ENETUNREACH
+			log.W4(cid, "t.icmp: egress: no family-aligned target for %s (origIs4? %t, localnat64? %t, alg? %t)",
+				target, origIs4, targetIsLocalNat64, undidAlg)
+			return false
+		}
+		// Fall back to `target` (not `origTarget`) so an accepted same-family Mark.IP
+		// override is preserved; opposite-family overrides were rejected above.
 		dst = target
 	}
 	smm.Target = dst.Addr().String()
