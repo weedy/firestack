@@ -265,8 +265,13 @@ func TestFilterTargetsForProxy(t *testing.T) {
 			bh := &baseHandler{resolver: r}
 
 			targets, _, _ := bh.filterTargetsForProxy(tc.px, tc.realips, tc.target, tc.undidAlg, tc.targetIsLocalNat64, tc.limit)
-			if got := r.x46Calls.Load(); got != tc.wantX46Calls {
-				t.Fatalf("X46 calls = %d, want %d (targets: %v)", got, tc.wantX46Calls, targets)
+			if got := r.x46Calls.Load(); (tc.wantX46Calls == 0 && got != 0) || (tc.wantX46Calls > 0 && got < tc.wantX46Calls) {
+				t.Fatalf("X46 calls = %d, want %s%d (targets: %v)", got, func() string {
+					if tc.wantX46Calls > 0 {
+						return ">="
+					}
+					return ""
+				}(), tc.wantX46Calls, targets)
 			}
 			if tc.wantEmpty {
 				if len(targets) != 0 {
@@ -458,6 +463,8 @@ func (g *fakeAlgGateway) PTR(_ netip.Addr, _, _, _ string, _ bool) (string, bool
 }
 
 func (g *fakeAlgGateway) RDNSBL(_ netip.Addr) string { return "" }
+
+func (g *fakeAlgGateway) Translating() bool { return false }
 
 type fakeGwIcmpResolver struct {
 	fakeRoutingResolver

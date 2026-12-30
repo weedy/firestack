@@ -138,11 +138,14 @@ func (pp *mockProxyProvider) ProxyTo(_ string, _ netip.AddrPort, _, _ string, pi
 func newTestServer(ctx context.Context, px ipn.ProxyProvider) (*server, context.CancelFunc) {
 	sctx, cancel := context.WithCancel(ctx)
 	ipp := netip.MustParseAddrPort("127.0.0.1:8443")
+	var pub [PublicKeySize]byte
+	pub[0] = 1
 	si := &server{
 		ctx:                sctx,
 		done:               cancel,
 		Proto:              stamps.StampProtoTypeDNSCrypt,
 		CryptoConstruction: xdns.XChacha20Poly1305,
+		ClientPubKey:       &pub,
 		Name:               "dc-test",
 		HostName:           "2.dnscrypt-cert.test",
 		UDPAddr:            *net.UDPAddrFromAddrPort(ipp),

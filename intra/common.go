@@ -845,9 +845,20 @@ func (h *baseHandler) filterTargetsForProxy(px ipn.Proxy, realips string, target
 	} else {
 		filtered, excluded, fallingback = h.filterFamilyForDialingWithFailSafe(realips)
 	}
-	if targetIsLocalNat64 && len(filtered) == 0 {
-		// Fail closed: do not allow makeIPPorts to fall back to the Local464 address.
-		return nil, excluded, fallingback
+	if targetIsLocalNat64 {
+		// Fail closed: filterFamilyForDialing may retain unspecified IPs (0.0.0.0/::),
+		// so verify at least one valid ipok() candidate exists before makeIPPorts can
+		// fall back to the internal Local464 address.
+		hasValid := false
+		for _, ip := range filtered {
+			if ipok(ip.Unmap()) {
+				hasValid = true
+				break
+			}
+		}
+		if !hasValid {
+			return nil, excluded, fallingback
+		}
 	}
 	targets = makeIPPorts(h.resolver, filtered, target, maybeIncludeOrig, limit)
 	return targets, excluded, fallingback
