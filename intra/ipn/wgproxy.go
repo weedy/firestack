@@ -373,6 +373,49 @@ func (w *wgproxy) tooyoung() bool {
 	return now()-w.latestOpen.Load() < ageThreshold.Milliseconds()
 }
 
+// refreshPollInterval bounds how fast Refresh() notices a concurrent Pause()/Stop().
+const refreshPollInterval = 50 * time.Millisecond
+
+func (w *wgproxy) refreshAbortErr() error {
+	if err := candial2(w.status.Load()); err != nil {
+		return err
+	}
+	if w.ctx != nil && w.ctx.Err() != nil {
+		return errProxyStopped
+	}
+	return nil
+}
+
+// waitForRefresh sleeps up to d, returning early if w is paused or stopped.
+func (w *wgproxy) waitForRefresh(d time.Duration) error {
+	if err := w.refreshAbortErr(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	ticker := time.NewTicker(refreshPollInterval)
+	defer ticker.Stop()
+	var done <-chan struct{}
+	if w.ctx != nil {
+		done = w.ctx.Done()
+	}
+	for {
+		select {
+		case <-timer.C:
+			return w.refreshAbortErr()
+		case <-done:
+			return core.OneErr(candial2(w.status.Load()), errProxyStopped)
+		case <-ticker.C:
+			if err := w.refreshAbortErr(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
 // Refresh implements Proxy.
 func (w *wgproxy) Refresh() (err error) {
 	status := w.status.Load()
@@ -396,27 +439,89 @@ func (w *wgproxy) Refresh() (err error) {
 	}
 
 	w.latestRefresh.Store(now)
+	abort := func(reason error) error {
+		// Allow an immediate refresh once resumed instead of suppressing it via minRefreshInterval.
+		w.latestRefresh.CompareAndSwap(now, lastRefresh)
+		log.D("proxy: wg: %s refresh aborted; status: %s => %s; err: %v",
+			w.tag(), pxstatus(status), pxstatus(w.Status()), reason)
+		return reason
+	}
+
 	resetDevice := (resetDeviceOnTNT && status == TNT) ||
 		(resetDeviceOnTUP && status == TUP)
 
 	w.latestPing.Store(0) // reset latest ping time
 
-	n := w.dns.Load().Refresh()
-	nn := w.remote.Load().Refresh()
+	// Run synchronous multihost DNS refreshes off-thread so Pause()/Stop()
+	// can abort Refresh() promptly instead of stalling for full resolver timeouts.
+	type mhResult struct {
+		n  int
+		nn int64
+	}
+	mhDone := make(chan mhResult, 1)
+	core.Go("wg.r.mh."+w.id, func() {
+		var res mhResult
+		if dnsm := w.dns.Load(); dnsm != nil {
+			res.n = dnsm.Refresh()
+		}
+		if rm := w.remote.Load(); rm != nil {
+			res.nn = rm.Refresh()
+		}
+		mhDone <- res
+	})
 
-	waitForMultihostRefresh()
+	var n int
+	var nn int64
+	{
+		ticker := time.NewTicker(refreshPollInterval)
+		var ctxDone <-chan struct{}
+		if w.ctx != nil {
+			ctxDone = w.ctx.Done()
+		}
+	waitMH:
+		for {
+			select {
+			case res := <-mhDone:
+				n, nn = res.n, res.nn
+				break waitMH
+			case <-ctxDone:
+				ticker.Stop()
+				return abort(core.OneErr(candial2(w.status.Load()), errProxyStopped))
+			case <-ticker.C:
+				if aerr := w.refreshAbortErr(); aerr != nil {
+					ticker.Stop()
+					return abort(aerr)
+				}
+			}
+		}
+		ticker.Stop()
+	}
+
+	if aerr := w.waitForRefresh(arbitraryWaitForViaHandshake); aerr != nil {
+		return abort(aerr)
+	}
 
 	via := w.getVia()
 	viaOK, didWait := false, false
 	if via != nil {
 		var viaDidRefresh bool
 		if viaDidRefresh, viaOK = via.onNotOK(); viaDidRefresh {
-			waitForViaHandshake()
+			if aerr := w.waitForRefresh(arbitraryWaitForViaHandshake); aerr != nil {
+				return abort(aerr)
+			}
 			didWait = true
 		}
 	}
 
+	if aerr := w.refreshAbortErr(); aerr != nil {
+		return abort(aerr)
+	}
+
 	err = w.resetMtu(via)
+	if aerr := w.refreshAbortErr(); aerr != nil {
+		return abort(aerr)
+	}
+
 	// for now, never reset since resetDeviceOnTNT is false
 	resetDevice = resetDevice && w.wgtun.ignoreTUNClose.CompareAndSwap(false, true)
 	if resetDevice {
@@ -436,7 +541,9 @@ func (w *wgproxy) Refresh() (err error) {
 		// err = w.Device.Up()
 		w.events <- tun.EventUp
 
-		waitForDeviceUp() // arbitrary wait for device to be up before sending ipcset
+		if aerr := w.waitForRefresh(arbitraryWaitForViaHandshake); aerr != nil {
+			return abort(aerr)
+		}
 
 		// Re-apply peer config so wireguard device uses freshly resolved endpoint IPs.
 		// remote.Refresh() above may have updated IPs; Device.Up() alone does not
