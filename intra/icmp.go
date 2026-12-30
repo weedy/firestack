@@ -87,17 +87,18 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 			undidAlg = false
 		}
 	}
-	targetIsLocalNat64 := !core.IsNil(h.resolver) && h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
-
-	preferred, _, _ := filterFamilyForDialing(h.resolver, realips)
-	dst := h.oneRealIPPort(preferred, target, !undidAlg && !targetIsLocalNat64)
+	// Stage 1 (Canonicalize): keep real IPv4/IPv6 candidates as-is with NO carrier X46 synthesis yet.
+	targetIsLocalNat64 := isLocalNat64(h.resolver, target.Addr())
+	seedTargets := canonicalizeCandidates(realips, target, undidAlg, targetIsLocalNat64)
+	dst := target
 	// Raw `msg` carries the ICMP version matching `origTarget`'s IP family (v4=type 8,
-	// v6=type 128). Do not send it over a ping socket of the opposite family (e.g.
-	// ICMPv4 written to udp6 after X46 translation); keep `dst` family-aligned.
-	// Fall back to `target` (not `origTarget`) so an accepted same-family Mark.IP
-	// override is preserved; opposite-family overrides were rejected above.
-	if dst.Addr().Unmap().Is4() != origTarget.Addr().Unmap().Is4() {
-		dst = target
+	// v6=type 128). Pick a family-aligned canonical seed destination for ProxyTo.
+	origIs4 := origTarget.Addr().Unmap().Is4()
+	for _, cand := range seedTargets {
+		if cand.Addr().Unmap().Is4() == origIs4 {
+			dst = cand
+			break
+		}
 	}
 	// on Android, uid is always "unknown" for icmp
 	cid, uid, _, pids := h.judge(res)
@@ -132,13 +133,21 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 		return false // denied
 	}
 
+	if len(seedTargets) <= 0 {
+		// Fail closed on poisoned/empty Local464 targets.
+		err = unix.ENETUNREACH
+		log.W4(cid, "t.icmp: egress: no real targets for %s (localnat64? %t)", target, targetIsLocalNat64)
+		return false
+	}
+
 	// delay flooders; this fn is async, so stalling doesn't block dispatchers
 	if secs := h.maybeStall(source); secs > 0 {
 		log.I4(cid, "t.icmp: flood: stalled %s => %s for %ds", source, target, secs)
 		time.Sleep(time.Duration(secs) * time.Second)
 	}
 
-	if px, err = h.prox.ProxyTo(cid, dst, "icmp", uid, pids); err != nil || px == nil {
+	// Stage 2 (Policy & ProxyTo): select proxy using canonicalized real destination BEFORE X46 synthesis.
+	if px, err = h.prox.ProxyTo(cid, dst, "icmp", uid, pids); err != nil || core.IsNil(px) {
 		err = log.EE4(cid, "t.icmp: egress: no proxy(%s); err %v", pids, err)
 		return false // denied
 	}
@@ -154,9 +163,25 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 		smm.RPID = ""
 	}
 
-	if px == nil || err != nil {
+	if core.IsNil(px) || err != nil {
 		return false // unhandled
 	}
+
+	// Stage 3 (Proxy-scoped family filter & on-demand X46).
+	scoped, _, _ := h.filterTargetsForProxy(px, realips, target, undidAlg, targetIsLocalNat64, 1)
+	if len(scoped) <= 0 {
+		err = unix.ENETUNREACH
+		return false
+	}
+	dst = scoped[0]
+	// Keep `dst` family-aligned with `origTarget` because raw `msg` carries the
+	// ICMP version matching `origTarget`'s IP family (v4=type 8, v6=type 128).
+	// Fall back to `target` (not `origTarget`) so an accepted same-family Mark.IP
+	// override is preserved; opposite-family overrides were rejected above.
+	if dst.Addr().Unmap().Is4() != origIs4 {
+		dst = target
+	}
+	smm.Target = dst.Addr().String()
 
 	h.loopAssoc(smm)
 	defer h.loopUnassoc(smm)
@@ -164,7 +189,12 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	rttstart := time.Now()
 	proto, anyaddr := anyaddrFor(dst)
 
-	uc, err := px.Dialer().Probe(proto, anyaddr)
+	d := px.Dialer()
+	if core.IsNil(d) {
+		err = unix.ENETUNREACH
+		return false
+	}
+	uc, err := d.Probe(proto, anyaddr)
 	defer core.Close(uc)
 	ucnil := uc == nil || core.IsNil(uc)
 

@@ -32,9 +32,11 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/celzero/firestack/intra/core"
+	"github.com/celzero/firestack/intra/dialers"
 	"github.com/celzero/firestack/intra/dnsx"
 	"github.com/celzero/firestack/intra/ipn"
 	"github.com/celzero/firestack/intra/log"
@@ -47,6 +49,10 @@ import (
 type tcpHandler struct {
 	*baseHandler
 	nat *tcpNat
+
+	nat64mu   sync.Mutex
+	exitNat64 map[string]net.Conn
+	lastProto atomic.Pointer[string]
 }
 
 const (
@@ -222,6 +228,19 @@ func NewTCPHandler(pctx context.Context, resolver dnsx.Resolver, prox ipn.ProxyP
 	h := &tcpHandler{
 		baseHandler: newBaseHandler(pctx, dnsx.NetTypeTCP, resolver, prox, listener),
 		nat:         newTCPNat(),
+		exitNat64:   make(map[string]net.Conn),
+	}
+	curProto := dialers.IPChanges().Load()
+	h.lastProto.Store(&curProto)
+	if pctx != nil {
+		// Tear down stale Exit 64:ff9b::/96 TCP sockets on underlay L3 transitions
+		// so wedged NAT64 flows do not hang until the multi-minute socket timeout.
+		dialers.IPChanges().On(pctx, func(next string) {
+			prevPtr := h.lastProto.Swap(&next)
+			if prevPtr == nil || *prevPtr != next {
+				h.closeStaleExitNat64(next)
+			}
+		})
 	}
 
 	core.Gx("tcp.ps", h.processSummaries)
@@ -236,6 +255,49 @@ func NewTCPHandler(pctx context.Context, resolver dnsx.Resolver, prox ipn.ProxyP
 func (h *tcpHandler) Reset() {
 	h.baseHandler.Reset()
 	h.nat.reset()
+	h.closeStaleExitNat64("reset")
+}
+
+func (h *tcpHandler) trackExitNat64(cid string, c net.Conn) {
+	if h == nil || len(cid) == 0 || c == nil || core.IsNil(c) {
+		return
+	}
+	h.nat64mu.Lock()
+	if h.exitNat64 == nil {
+		h.exitNat64 = make(map[string]net.Conn)
+	}
+	h.exitNat64[cid] = c
+	h.nat64mu.Unlock()
+}
+
+func (h *tcpHandler) untrackExitNat64(cid string) {
+	if h == nil || len(cid) == 0 {
+		return
+	}
+	h.nat64mu.Lock()
+	delete(h.exitNat64, cid)
+	h.nat64mu.Unlock()
+}
+
+func (h *tcpHandler) closeStaleExitNat64(reason string) int {
+	if h == nil {
+		return 0
+	}
+	h.nat64mu.Lock()
+	if len(h.exitNat64) == 0 {
+		h.nat64mu.Unlock()
+		return 0
+	}
+	stale := make([]core.MinConn, 0, len(h.exitNat64))
+	for cid, c := range h.exitNat64 {
+		stale = append(stale, c)
+		delete(h.exitNat64, cid)
+	}
+	h.nat64mu.Unlock()
+
+	clos(stale...)
+	log.I("tcp: nat64: closed %d stale Exit 64:ff9b:: conns (reason: %s)", len(stale), reason)
+	return len(stale)
 }
 
 // Error implements netstack.GTCPConnHandler.
@@ -400,22 +462,20 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		realips = target.Addr().String()
 		undidAlg = false
 	}
+	// Stage 1 (Canonicalize): keep real IPv4/IPv6 candidates as-is with NO carrier X46 synthesis yet.
 	// ref udp.go:Connect fn
-	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
-
-	filtered, excluded, fallingback := h.filterFamilyForDialingWithFailSafe(realips)
-	actualTargets := makeIPPorts(h.resolver, filtered, target, !undidAlg && !targetIsLocalNat64, 0)
+	targetIsLocalNat64 := isLocalNat64(h.resolver, target.Addr())
+	seedTargets := canonicalizeCandidates(realips, target, undidAlg, targetIsLocalNat64)
 	cid, uid, fid, pids := h.judge(res, domains, target.String())
 
-	if len(actualTargets) <= 0 { // unlikely
-		actualTargets = []netip.AddrPort{target}
+	firstAddr := target.Addr()
+	if len(seedTargets) > 0 {
+		firstAddr = seedTargets[0].Addr()
 	}
-
-	// actualTargets[0] may be same as target
-	smm = tcpSummary(cid, uid, src.Addr(), actualTargets[0].Addr())
+	smm = tcpSummary(cid, uid, src.Addr(), firstAddr)
 
 	if h.status.Load() == HDLEND {
-		err = log.EE4(cid, "tcp: proxy: %s end %s => %s [%v]", cid, src, target, actualTargets)
+		err = log.EE4(cid, "tcp: proxy: %s end %s => %s [%v]", cid, src, target, seedTargets)
 		clos(gconn)
 		h.queueSummary(smm.done(err))
 		return deny
@@ -438,6 +498,15 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		return deny
 	}
 
+	if len(seedTargets) <= 0 {
+		// Fail closed on poisoned/empty Local464 targets (never dial 64:ff9b:1:fffe::/96).
+		err = errTcpNoTarget
+		log.W4(cid, "tcp: proxy: %s no real targets for %s (localnat64? %t)", cid, target, targetIsLocalNat64)
+		clos(gconn)
+		h.queueSummary(smm.done(err))
+		return deny
+	}
+
 	happyeyeballs := settings.HappyEyeballs()
 
 	if isAnyBasePid(pids) && h.isDNS(target) { // see udp.go:Connect
@@ -456,47 +525,91 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		} // else not a dns request
 	} // if ipn.Exit then let it connect as-is (aka exit)
 
-	if log.Verbose {
-		log.V4(cid, "tcp: %s proxying %s => %s [%v] (excluded: %v) for %s; pids: %s; localnat64? %t / happyeye? %t",
-			cid, src, target, actualTargets, excluded, uid, pids, targetIsLocalNat64, happyeyeballs)
-	}
+	// Stage 2 (Policy & ProxyTo): select proxy using canonicalized real destination BEFORE X46 synthesis.
+	var px ipn.Proxy
+	var selectedSeed netip.AddrPort
+	for i, seedDst := range seedTargets {
+		px, err = h.prox.ProxyTo(cid, seedDst, "tcp", uid, pids)
+		selectedSeed = seedDst
 
-	cont := true
-	// pick all realips to connect to
-	for i, dstipp := range actualTargets {
-		// dstipp may be v4 or v6 regardless of target addr
-		targetstr := dstipp.Addr().String()
-
-		var px ipn.Proxy = nil
-		px, err = h.prox.ProxyTo(cid, dstipp, "tcp", uid, pids)
-
-		// TODO: wait to break circular route after going through all actualTargets?
+		// TODO: wait to break circular route after going through all seedTargets?
 		if errors.Is(err, ipn.ErrCircularRoute) {
-			log.E4(cid, "tcp: loop: dial: break1: #%d: %s circular route; dst(%s) for %s; exiting...", i, cid, dstipp, uid)
+			log.E4(cid, "tcp: loop: dial: break1: #%d: %s circular route; dst(%s) for %s; exiting...", i, cid, seedDst, uid)
 			// do not invoke ProxyTo (as it also pins dst to ipn.Exit)
 			// we only want to break "circular loop" just this one time.
 			px, err = h.prox.ProxyFor(ipn.Exit)
 		}
 
-		// last chosen (but not dialed in) proxy (which error)
-		smm.Target = targetstr // addr may be invalid
-		smm.PID = pidstr(px)   // px may be nil
+		smm.Target = seedDst.Addr().String()
+		smm.PID = pidstr(px)
 		smm.RPID = ipn.ViaID(px)
 
-		if err != nil || px == nil {
+		if err != nil || core.IsNil(px) {
 			err = log.WE4(cid, "tcp: dial: #%d: %s proxy(%s) to dst(%s) for %s; err %v",
-				i, cid, smm.PID, dstipp, uid, err)
+				i, cid, smm.PID, seedDst, uid, err)
 			continue
 		}
+		break
+	}
 
-		if h.loopDetected(smm) {
+	if err != nil || core.IsNil(px) {
+		h.queueSummary(smm.done(core.OneErr(err, errTcpNoTarget)))
+		clos(gconn)
+		return deny
+	}
+
+	// Stage 3 (Proxy-scoped family filter & on-demand X46):
+	// Underlay proxies (Exit/unhopped Base) synthesize 64:ff9b::/96 on demand;
+	// overlay proxies (wg*, SOCKS5, HTTP, RPN) never receive carrier 64:ff9b::/96 targets.
+	actualTargets, excluded, fallingback := h.filterTargetsForProxy(px, realips, target, undidAlg, targetIsLocalNat64, 0)
+	if len(actualTargets) <= 0 {
+		err = errTcpNoTarget
+		log.W4(cid, "tcp: proxy: %s no targets after proxy(%s) filter for %s (localnat64? %t)",
+			cid, smm.PID, target, targetIsLocalNat64)
+		h.queueSummary(smm.done(err))
+		clos(gconn)
+		return deny
+	}
+
+	if log.Verbose {
+		log.V4(cid, "tcp: %s proxying %s => %s [%v] via %s (seed: %s, excluded: %v) for %s; pids: %s; localnat64? %t / happyeye? %t",
+			cid, src, target, actualTargets, smm.PID, selectedSeed, excluded, uid, pids, targetIsLocalNat64, happyeyeballs)
+	}
+
+	cont := true
+	loopBroken := false
+	// pick all realips to connect to
+	for i := 0; i < len(actualTargets); i++ {
+		dstipp := actualTargets[i]
+		// dstipp may be v4 or v6 regardless of target addr
+		smm.Target = dstipp.Addr().String()
+		smm.PID = pidstr(px)
+		smm.RPID = ipn.ViaID(px)
+
+		if !loopBroken && h.loopDetected(smm) {
+			loopBroken = true
 			log.I4(cid, "tcp: dial: loop: break2: #%d %s %s => %s via %s for %s; exiting...", i, cid, src, dstipp, smm.PID, uid)
 			px, err = h.prox.ProxyTo(cid+"/loop", dstipp, "tcp", uid, onlyExitPid)
+			if core.IsNil(px) || err != nil {
+				continue
+			}
 			smm.PID = ipn.Exit
 			smm.RPID = ""
+			// Recompute targets cleanly for Exit so underlay X46 synthesis runs on demand.
+			exitTargets, exc, fb := h.filterTargetsForProxy(px, realips, target, undidAlg, targetIsLocalNat64, 0)
+			if len(exitTargets) <= 0 {
+				err = errTcpNoTarget
+				break
+			}
+			actualTargets = exitTargets
+			excluded = exc
+			fallingback = fb
+			i = 0
+			dstipp = actualTargets[0]
+			smm.Target = dstipp.Addr().String()
 		}
 
-		if px == nil || err != nil { // unlikely
+		if core.IsNil(px) || err != nil { // unlikely
 			continue
 		}
 
@@ -527,14 +640,24 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 	targetstr := target.String()
 
 	if errOnNoRoute {
-		if canroute := px.Router().Contains(smm.ID, targetstr); !canroute {
-			// make sure to not delay in HappyEyeballs scenario?
-			return cont, log.WE4(smm.ID, "proxy(%s) has no route to %s (<= %s)", pidstr(px), targetstr, src)
+		rt := px.Router()
+		if !core.IsNil(rt) {
+			if canroute := rt.Contains(smm.ID, targetstr); !canroute {
+				// make sure to not delay in HappyEyeballs scenario?
+				return cont, log.WE4(smm.ID, "proxy(%s) has no route to %s (<= %s)", pidstr(px), targetstr, src)
+			}
 		}
 	}
 
 	var bindAddr netip.AddrPort
 	pid := pidstr(px)
+	// Skip stale carrier 64:ff9b::/96 Exit targets if the underlay switched away from IPv6.
+	if pid == ipn.Exit && isWellKnownNat64(target.Addr()) && !dialers.Use6() {
+		ptmode := settings.PtMode.Load()
+		if ptmode != settings.PtModeForce && ptmode != settings.PtModeForce46 {
+			return cont, log.WE4(smm.ID, "tcp: %s skipping stale nat64 target %s on non-v6 underlay", smm.ID, targetstr)
+		}
+	}
 	eim := settings.EndpointIndependentMapping.Load()
 	portfwd := settings.PortForward.Load()
 	canportfwd := portfwd && ipn.Remote(pid)
@@ -560,14 +683,18 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 	// github.com/google/gvisor/blob/5ba35f516b5c2/test/benchmarks/tcp/tcp_proxy.go#L359
 	// ref: stackoverflow.com/questions/63656117
 	// ref: stackoverflow.com/questions/40328025
+	d := px.Dialer()
+	if core.IsNil(d) {
+		return cont, errTcpSetupConn
+	}
 	if bindAddr.IsValid() {
-		pc, err = px.Dialer().DialBind("tcp", bindAddr.String(), targetstr)
+		pc, err = d.DialBind("tcp", bindAddr.String(), targetstr)
 		dialbindOK = err == nil
 		logwif4(smm.ID, !dialbindOK)("tcp: %s dialbind ok? %t (%s [%s] => %s via %s); err? %v",
 			smm.ID, dialbindOK, src, bindAddr, targetstr, pid, err)
 	}
 	if !dialbindOK {
-		pc, err = px.Dialer().Dial("tcp", targetstr)
+		pc, err = d.Dial("tcp", targetstr)
 	}
 	if err == nil {
 		smm.Rtt = time.Since(start).Milliseconds()
@@ -612,7 +739,14 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 	if eim {
 		h.natAssoc(smm.PID, src, dstlocal)
 	}
+	trackNat64 := smm.PID == ipn.Exit && isWellKnownNat64(target.Addr())
+	if trackNat64 {
+		h.trackExitNat64(smm.ID, dst)
+	}
 	core.Go("tcp.forward."+smm.ID, func() {
+		if trackNat64 {
+			defer h.untrackExitNat64(smm.ID)
+		}
 		defer h.loopUnassoc(smm)
 		h.flowing(smm)
 		h.forward(gconn, rwext{dst, tcptimeout}, smm) // src always *gonet.TCPConn
