@@ -764,7 +764,7 @@ func iscircular(p Proxy, ip string) bool {
 }
 
 func healthy(p Proxy) error {
-	if p == nil {
+	if p == nil || core.IsNil(p) {
 		return errProxyNotFound
 	}
 
@@ -781,7 +781,14 @@ func healthy(p Proxy) error {
 
 	// TODO: via, _ := p.Router().Via()
 
-	stat := p.Router().Stat()
+	r := p.Router()
+	if r == nil || core.IsNil(r) {
+		return errProxyNotFound
+	}
+	stat := r.Stat()
+	if stat == nil {
+		return errProxyNotFound
+	}
 	now := now()
 	age := now - stat.LastOpen
 
@@ -792,7 +799,10 @@ func healthy(p Proxy) error {
 	lastOK := stat.LastOK
 	lastOKNeverOK := lastOK <= 0
 	lastOKBeyondThres := lastOK > 0 && now-lastOK > lastOKThreshold.Milliseconds()
-	if (oldEnough && lastOKNeverOK) || lastOKBeyondThres {
+	// Gate lastOKBeyondThres by oldEnough so a freshly opened/bounced socket
+	// gets ageThreshold grace to complete a new handshake instead of being
+	// immediately rejected by a stale pre-bounce LastOK timestamp.
+	if oldEnough && (lastOKNeverOK || lastOKBeyondThres) {
 		core.Gx("proxy.health.TNT."+pid, func() { p.onNotOK() }) // not ok for too long
 		return fmt.Errorf("proxy: %s not ok; age: %s / %s / lastOKNeverOK? %t / lastOKBeyondThres? %t",
 			pid, core.FmtMillis(age), pxstatus(status), lastOKNeverOK, lastOKBeyondThres)
