@@ -2707,8 +2707,30 @@ func Req(t Transport, network string, q *dns.Msg, smm *x.DNSSummary) (*dns.Msg, 
 func ChooseHealthyProxy(who, proto string, ipps []netip.AddrPort, pids []string, px ipn.ProxyProvider) (pid string) {
 	var errs []error
 	pid = NetNoProxy
-	if len(pids) > 0 {
-		pid = pids[0]
+	if px == nil || core.IsNil(px) {
+		log.E("%s: no proxy provider for %v among %v", who, ipps, pids)
+		return
+	}
+	// Exclude paused or ended proxies before querying ProxyTo so callers never
+	// reuse a pinned-but-paused proxy or fall back to an inactive pids[0].
+	active := make([]string, 0, len(pids))
+	for _, cand := range pids {
+		if len(cand) <= 0 {
+			continue
+		}
+		if p, perr := px.ProxyFor(cand); perr == nil && p != nil && !core.IsNil(p) {
+			if st := p.Status(); st == ipn.TPU || st == ipn.END {
+				log.D("%s: skipping inactive proxy %s (status %d)", who, cand, st)
+				continue
+			}
+		}
+		active = append(active, cand)
+	}
+	if len(active) <= 0 {
+		if len(pids) > 0 {
+			log.W("%s: no active proxy among %v for %v", who, pids, ipps)
+		}
+		return NetNoProxy
 	}
 	foundProxy := false
 	cipp := netip.AddrPort{}
@@ -2716,7 +2738,15 @@ func ChooseHealthyProxy(who, proto string, ipps []netip.AddrPort, pids []string,
 		if !ipp.IsValid() {
 			continue
 		}
-		if p, err := px.ProxyTo(who, ipp, proto, protect.MyUid, pids); err == nil {
+		if p, err := px.ProxyTo(who, ipp, proto, protect.MyUid, active); err == nil {
+			if p == nil || core.IsNil(p) {
+				continue
+			}
+			// Guard against a proxy pausing/stopping after the pre-filter above.
+			if st := p.Status(); st == ipn.TPU || st == ipn.END {
+				log.D("%s: ProxyTo returned inactive proxy %s (status %d) for %s", who, proxyID(p), st, ipp)
+				continue
+			}
 			pid = proxyID(p)
 			foundProxy = pid != NetNoProxy
 			cipp = ipp
@@ -2725,8 +2755,11 @@ func ChooseHealthyProxy(who, proto string, ipps []netip.AddrPort, pids []string,
 			errs = append(errs, err)
 		}
 	}
-	logeif(!foundProxy)("%s: proxy for %s [among %v]; choosing %s among %v; errs? %v",
-		who, cipp, ipps, pid, pids, core.JoinErr(errs...))
+	if !foundProxy {
+		pid = active[0]
+	}
+	logeif(!foundProxy)("%s: proxy for %s [among %v]; choosing %s among %v (active: %v); errs? %v",
+		who, cipp, ipps, pid, pids, active, core.JoinErr(errs...))
 	return
 }
 
@@ -2752,7 +2785,7 @@ func ChooseHealthyProxyHostPort(who, proto string, host string, port uint16, pid
 }
 
 func OverrideStatusFrom(p x.Proxy) (bool, int32) {
-	if p == nil {
+	if p == nil || core.IsNil(p) {
 		return false, Unknown
 	}
 	if s := p.Status(); s == ipn.TPU {

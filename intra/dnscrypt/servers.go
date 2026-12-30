@@ -72,7 +72,20 @@ type server struct {
 	RelayTCPAddrs atomic.Pointer[[]net.TCPAddr] // anonymous relays, if any
 
 	status atomic.Int32 // status of the last query
+
+	// tracks the last dialed proxy/relay handle so dialer changes tear down stale conns
+	lastDialer atomic.Uint64
+
+	// tracks active in-flight UDP/TCP conns so Refresh/Stop/dialer change close them promptly
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
 }
+
+var (
+	errServerPaused  = errors.New("dnscrypt: proxy paused")
+	errServerStopped = errors.New("dnscrypt: server stopped")
+	errConnClosed    = errors.New("dnscrypt: connection closed")
+)
 
 var _ dnsx.Transport = (*server)(nil)
 
@@ -436,10 +449,98 @@ func (s *server) getRelay() ipn.Proxy {
 	if s.relayref == nil {
 		return nil
 	}
-	if p, valid := s.relayref.Get(); valid {
+	if p, valid := s.relayref.Get(); valid && !core.IsNil(p) {
 		return p
 	}
 	return nil
+}
+
+func (s *server) closed() bool {
+	if s == nil {
+		return true
+	}
+	if s.status.Load() == dnsx.DEnd {
+		return true
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return true
+	}
+	return false
+}
+
+// trackConn registers an active in-flight connection on s so Refresh/Stop or a
+// dialer change can close it immediately instead of waiting for its 8s deadline.
+func (s *server) trackConn(c net.Conn) bool {
+	if s == nil || c == nil || core.IsNil(c) {
+		return false
+	}
+	if s.closed() {
+		return false
+	}
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.closed() {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[c] = struct{}{}
+	return true
+}
+
+func (s *server) untrackConn(c net.Conn) {
+	if s == nil || c == nil {
+		return
+	}
+	s.connsMu.Lock()
+	delete(s.conns, c)
+	s.connsMu.Unlock()
+}
+
+// closeConns closes all currently tracked in-flight connections outside the lock.
+func (s *server) closeConns() {
+	if s == nil {
+		return
+	}
+	s.connsMu.Lock()
+	if len(s.conns) == 0 {
+		s.connsMu.Unlock()
+		return
+	}
+	toClose := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		toClose = append(toClose, c)
+	}
+	clear(s.conns)
+	s.connsMu.Unlock()
+
+	for _, c := range toClose {
+		clos(c)
+	}
+}
+
+// allProxiesPaused reports whether pids contains at least one proxy ID and
+// every listed proxy is currently paused (ipn.TPU).
+func (s *server) allProxiesPaused(pids []string) bool {
+	if s == nil || len(pids) == 0 || s.proxies == nil || core.IsNil(s.proxies) {
+		return false
+	}
+	sawAny := false
+	for _, id := range pids {
+		if len(id) <= 0 {
+			continue
+		}
+		p, err := s.proxies.ProxyFor(id)
+		if err != nil || p == nil || core.IsNil(p) {
+			return false
+		}
+		if p.Status() != ipn.TPU {
+			return false
+		}
+		sawAny = true
+	}
+	return sawAny
 }
 
 func (s *server) IPPorts() []netip.AddrPort {
@@ -450,7 +551,7 @@ func (s *server) IPPorts() []netip.AddrPort {
 }
 
 func (s *server) Status() int32 {
-	if px := s.getRelay(); px != nil {
+	if px := s.getRelay(); px != nil && !core.IsNil(px) {
 		if y, to := dnsx.OverrideStatusFrom(px); y {
 			return to
 		}
@@ -468,7 +569,10 @@ func (s *server) Status() int32 {
 func (s *server) Stop() error {
 	if s != nil {
 		s.status.Store(dnsx.DEnd)
-		s.done() // also call into unregister
+		if s.done != nil {
+			s.done() // also call into unregister
+		}
+		s.closeConns()
 	}
 	return nil
 }
@@ -492,20 +596,41 @@ func (s *server) dialtcp(pid string, addr *net.TCPAddr) (net.Conn, error) {
 }
 
 func (s *server) dialpx(pid, proto string, addr string) (net.Conn, error) {
-	relay := s.getRelay()
-	if relay != nil {
-		// addr is always ip:port; hence protect.dialers are not needed
-		return relay.Dialer().Dial(proto, addr)
+	if s.closed() {
+		return nil, errServerStopped
 	}
-	pxs := s.proxies
-	if pxs == nil {
+	var px ipn.Proxy
+	if relay := s.getRelay(); relay != nil {
+		px = relay
+	} else {
+		pxs := s.proxies
+		if pxs == nil || core.IsNil(pxs) {
+			return nil, dnsx.ErrNoProxyProvider
+		}
+		var err error
+		px, err = pxs.ProxyFor(pid)
+		if err != nil || px == nil || core.IsNil(px) {
+			return nil, core.OneErr(err, dnsx.ErrNoProxyProvider)
+		}
+	}
+	// Fail fast instead of dialing a paused or stopped proxy/relay.
+	switch px.Status() {
+	case ipn.TPU:
+		return nil, errServerPaused
+	case ipn.END:
+		return nil, errServerStopped
+	}
+	d := px.Dialer()
+	if d == nil || core.IsNil(d) {
 		return nil, dnsx.ErrNoProxyProvider
 	}
-	px, err := pxs.ProxyFor(pid)
-	if err == nil {
-		return px.Dialer().Dial(proto, addr) // ref comment above
+	// Close any in-flight conns opened on a previous dialer/proxy handle.
+	hdl := px.Handle()
+	if prev := s.lastDialer.Swap(hdl); prev != 0 && prev != hdl {
+		s.closeConns()
 	}
-	return nil, err
+	// addr is always ip:port; hence protect.dialers are not needed
+	return d.Dial(proto, addr)
 }
 
 // TODO: choose proxy w/ proto "tcp" or "udp"
