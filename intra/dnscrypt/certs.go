@@ -16,10 +16,12 @@ package dnscrypt
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/celzero/firestack/intra/core"
@@ -55,7 +57,11 @@ var (
 func fetchCurrentDNSCryptCert(proxy *DcMulti, serverName *string, pk ed25519.PublicKey, serverAddress string, providerName string) (certinfo, error) {
 	exit := proxy.exit
 
-	if exit == nil {
+	if exit == nil || core.IsNil(exit) {
+		return certinfo{}, log.EE("%v for %s", dnsx.ErrNoProxyProvider, serverAddress)
+	}
+	dialer := exit.Dialer()
+	if dialer == nil || core.IsNil(dialer) {
 		return certinfo{}, log.EE("%v for %s", dnsx.ErrNoProxyProvider, serverAddress)
 	}
 	if len(pk) != ed25519.PublicKeySize {
@@ -74,7 +80,7 @@ func fetchCurrentDNSCryptCert(proxy *DcMulti, serverName *string, pk ed25519.Pub
 		log.W("dnscrypt: [%v] is not v2, ('%v' doesn't start with '2.dnscrypt-cert.')", *serverName, providerName)
 	}
 	log.I("dnscrypt: [%v] Fetching DNSCrypt certificate for [%s] at [%v]", *serverName, providerName, serverAddress)
-	in, rtt, err := dnsExchange(exit.Dialer(), &query, serverAddress, serverName)
+	in, rtt, err := dnsExchangeCtx(proxy.ctx, dialer, &query, serverAddress, serverName)
 	if err != nil || in == nil {
 		log.W("dnscrypt: [%s] TIMEOUT %v", *serverName, err)
 		return certinfo{}, log.EE("%v for %s: %v", errFetchingCerts, serverAddress, err)
@@ -213,16 +219,32 @@ func packTxtString(s string) []byte {
 }
 
 func dnsExchange(dialer protect.RDialer, query *dns.Msg, serverAddress string, serverName *string) (*dns.Msg, time.Duration, error) {
+	return dnsExchangeCtx(context.Background(), dialer, query, serverAddress, serverName)
+}
+
+func dnsExchangeCtx(ctx context.Context, dialer protect.RDialer, query *dns.Msg, serverAddress string, serverName *string) (*dns.Msg, time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// always use udp to fetch certs since most servers like adguard, cleanbrowsing
 	// don't support fetching certs over tcp
 
 	// add padding to ensure that the cert txt response is large enough
 	minsz := 480
+	totalAttempts := 4
 	cancelChannel := make(chan struct{})
-	channel := make(chan dnsExchangeResponse)
+	var cancelOnce sync.Once
+	cancelAll := func() {
+		cancelOnce.Do(func() {
+			close(cancelChannel)
+		})
+	}
+	defer cancelAll()
+	// Buffer channel so late goroutines never leak when returning early.
+	channel := make(chan dnsExchangeResponse, totalAttempts)
 	var err error
 
-	for tries := range 4 {
+	for tries := range totalAttempts {
 		queryCopy := query.Copy()
 		queryCopy.Id += uint16(tries) // use different ID per attempt
 		proto := "udp"
@@ -235,9 +257,22 @@ func dnsExchange(dialer protect.RDialer, query *dns.Msg, serverAddress string, s
 		core.Go2("cert.dnsExchange", func(query *dns.Msg, delay time.Duration) {
 
 			option := dnsExchangeResponse{err: errCancelled}
-			time.Sleep(delay)
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-cancelChannel:
+					t.Stop()
+					return
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
 			select {
 			case <-cancelChannel:
+				return
+			case <-ctx.Done():
 				return
 			default:
 				option = _dnsExchange(dialer, proto, query, serverAddress, minsz)
@@ -247,8 +282,8 @@ func dnsExchange(dialer protect.RDialer, query *dns.Msg, serverAddress string, s
 		}, queryCopy, timeout)
 	}
 	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
 	var bestOption *dnsExchangeResponse
-	totalAttempts := 4
 	for i := 0; i < totalAttempts; i++ {
 		select {
 		case res := <-channel:
@@ -257,12 +292,15 @@ func dnsExchange(dialer protect.RDialer, query *dns.Msg, serverAddress string, s
 					bestOption = &res
 				} else if res.rtt < bestOption.rtt {
 					bestOption = &res
-					close(cancelChannel)
+					cancelAll()
 					i = totalAttempts // break
 				}
 			} else {
 				err = res.err
 			}
+		case <-ctx.Done():
+			err = core.OneErr(ctx.Err(), errCancelled)
+			i = totalAttempts // break
 		case <-deadline.C:
 			i = totalAttempts // break
 		}
