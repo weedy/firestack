@@ -595,6 +595,247 @@ func download(id string, local, remote net.Conn) (n int64, err error) {
 	return
 }
 
+// isLocalNat64 reports whether ip belongs to Firestack's Local464Resolver prefix.
+func isLocalNat64(r dnsx.Resolver, ip netip.Addr) bool {
+	if core.IsNil(r) {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return false
+	}
+	return r.IsNat64(dnsx.Local464Resolver, ip)
+}
+
+var wellKnownNat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
+// isWellKnownNat64 reports whether ip is inside RFC 6052 well-known NAT64 prefix 64:ff9b::/96.
+func isWellKnownNat64(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsValid() && ip.Is6() && wellKnownNat64Prefix.Contains(ip)
+}
+
+// isUnderlayProxy returns true for underlay proxies that dial the OS network directly
+// and may use carrier DNS64/NAT64 (64:ff9b::/96) synthesis via dnsx.System.
+// Overlay proxies (wg*, SOCKS5, HTTP, RPN, hopped Base, and Exit64 which manages
+// its own public NAT64 prefixes) must never receive carrier 64:ff9b:: targets.
+func isUnderlayProxy(px ipn.Proxy) bool {
+	if core.IsNil(px) {
+		return false
+	}
+	id := px.ID()
+	if id == ipn.Exit {
+		return true
+	}
+	if id == ipn.Base {
+		if r := px.Router(); !core.IsNil(r) {
+			if via, err := r.Via(); err == nil && !core.IsNil(via) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// canonicalizeCandidates implements Stage 1 of the destination-first flow pipeline:
+// unmaps and deduplicates real IPv4/IPv6 candidates without applying underlay family
+// filtering or carrier DNS64/NAT64 (64:ff9b::/96) X46 synthesis.
+// When targetIsLocalNat64 is true and realips yields no valid real IPs, it fails closed
+// by returning nil so the internal 64:ff9b:1:fffe::/96 address is never dialed.
+func canonicalizeCandidates(realips string, target netip.AddrPort, undidAlg, targetIsLocalNat64 bool) []netip.AddrPort {
+	origip := target.Addr().Unmap()
+	origport := target.Port()
+	maybeIncludeOrig := !undidAlg && !targetIsLocalNat64 && ipok(origip)
+
+	ips := dnsx.Csv2Netip(realips)
+	out := make([]netip.AddrPort, 0, len(ips)+1)
+	seen := make(map[netip.AddrPort]struct{}, len(ips)+1)
+	addUnique := func(ap netip.AddrPort) {
+		if !ap.IsValid() {
+			return
+		}
+		if _, dup := seen[ap]; dup {
+			return
+		}
+		seen[ap] = struct{}{}
+		out = append(out, ap)
+	}
+
+	if maybeIncludeOrig {
+		addUnique(netip.AddrPortFrom(origip, origport))
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ipok(ip) {
+			continue
+		}
+		addUnique(netip.AddrPortFrom(ip, origport))
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if targetIsLocalNat64 {
+		// Fail closed: never leak Local464 fake address as a dial target.
+		return nil
+	}
+	if ipok(origip) {
+		return []netip.AddrPort{netip.AddrPortFrom(origip, origport)}
+	}
+	return nil
+}
+
+// filterOverlayTargets filters real IPv4/IPv6 targets strictly according to an overlay
+// proxy's advertised Router.IP4()/IP6() capabilities. It never consults underlay
+// dialers.Use4()/Use6() or settings.PtMode and never synthesizes carrier 64:ff9b::/96 targets.
+func filterOverlayTargets(px ipn.Proxy, realips string, target netip.AddrPort, maybeIncludeOrig, targetIsLocalNat64 bool, limit int) (targets []netip.AddrPort, excluded []netip.Addr, fallingback bool) {
+	use4, use6 := true, true
+	if !core.IsNil(px) {
+		if rt := px.Router(); !core.IsNil(rt) {
+			use4 = rt.IP4()
+			use6 = rt.IP6()
+		}
+	}
+
+	origip := target.Addr().Unmap()
+	origport := target.Port()
+	orig4 := origip.Is4()
+	orig6 := origip.Is6()
+
+	pref4, pref6 := use4, use6
+	if use4 && use6 && origip.IsValid() {
+		pref4 = orig4
+		pref6 = orig6
+	}
+
+	ips := dnsx.Csv2Netip(realips)
+	var included []netip.Addr
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ipok(ip) {
+			continue
+		}
+		if (use4 && ip.Is4()) || (use6 && ip.Is6()) {
+			included = append(included, ip)
+		} else {
+			excluded = append(excluded, ip)
+		}
+	}
+
+	willIncludeOrig := maybeIncludeOrig && ipok(origip) && ((pref4 && orig4) || (pref6 && orig6))
+
+	if len(included) <= 0 && !willIncludeOrig {
+		if len(excluded) > 0 {
+			fallingback = true
+			included = excluded
+			excluded = nil
+		}
+	} else if !fallingback && len(excluded) > 0 && len(included) > 0 && limit != 1 {
+		// Mirror fail-safe behavior with one opposite-family native IP (never X46).
+		included = append(included, core.ChooseOne(excluded))
+	}
+
+	var primary, secondary []netip.AddrPort
+	for _, v := range included {
+		v = v.Unmap()
+		if !ipok(v) {
+			continue
+		}
+		if v == origip && willIncludeOrig {
+			continue
+		}
+		ap := netip.AddrPortFrom(v, origport)
+		if (v.Is4() && pref4) || (v.Is6() && pref6) {
+			primary = append(primary, ap)
+		} else {
+			secondary = append(secondary, ap)
+		}
+	}
+
+	if len(primary) > 1 {
+		primary = core.ShuffleInPlace(primary)
+	}
+	if len(secondary) > 1 {
+		secondary = core.ShuffleInPlace(secondary)
+	}
+
+	out := make([]netip.AddrPort, 0, len(primary)+len(secondary)+1)
+	seen := make(map[netip.AddrPort]struct{}, len(primary)+len(secondary)+1)
+	addUnique := func(ap netip.AddrPort) {
+		if !ap.IsValid() {
+			return
+		}
+		if _, dup := seen[ap]; dup {
+			return
+		}
+		seen[ap] = struct{}{}
+		out = append(out, ap)
+	}
+
+	if willIncludeOrig {
+		addUnique(netip.AddrPortFrom(origip, origport))
+	}
+	for _, ap := range primary {
+		addUnique(ap)
+	}
+	for _, ap := range secondary {
+		addUnique(ap)
+	}
+
+	if len(out) > 0 {
+		if limit > 0 && len(out) > limit {
+			return out[:limit], excluded, fallingback
+		}
+		return out, excluded, fallingback
+	}
+	if targetIsLocalNat64 {
+		// Fail closed: never return the internal Local464 target address.
+		return nil, excluded, fallingback
+	}
+	if ipok(origip) {
+		return []netip.AddrPort{netip.AddrPortFrom(origip, origport)}, excluded, fallingback
+	}
+	return nil, excluded, fallingback
+}
+
+// filterTargetsForProxy implements Stage 3 of the destination-first flow pipeline:
+//   - For underlay proxies (Exit / unhopped Base): applies underlay family filtering
+//     and on-demand carrier DNS64/NAT64 (64:ff9b::/96) X46 synthesis via dnsx.System.
+//   - For overlay proxies (wg*, SOCKS5, HTTP, RPN, hopped Base, Exit64): filters strictly
+//     by proxy Router.IP4()/IP6() and never synthesizes carrier 64:ff9b::/96 addresses.
+//
+// In both paths, Local464 targets fail closed (return nil) when no valid real IPs exist.
+func (h *baseHandler) filterTargetsForProxy(px ipn.Proxy, realips string, target netip.AddrPort, undidAlg, targetIsLocalNat64 bool, limit int) (targets []netip.AddrPort, excluded []netip.Addr, fallingback bool) {
+	maybeIncludeOrig := !undidAlg && !targetIsLocalNat64
+	if !isUnderlayProxy(px) {
+		return filterOverlayTargets(px, realips, target, maybeIncludeOrig, targetIsLocalNat64, limit)
+	}
+
+	var filtered []netip.Addr
+	if limit == 1 {
+		filtered, excluded, fallingback = filterFamilyForDialing(h.resolver, realips)
+	} else {
+		filtered, excluded, fallingback = h.filterFamilyForDialingWithFailSafe(realips)
+	}
+	if targetIsLocalNat64 {
+		// Fail closed: filterFamilyForDialing may retain unspecified IPs (0.0.0.0/::),
+		// so verify at least one valid ipok() candidate exists before makeIPPorts can
+		// fall back to the internal Local464 address.
+		hasValid := false
+		for _, ip := range filtered {
+			if ipok(ip.Unmap()) {
+				hasValid = true
+				break
+			}
+		}
+		if !hasValid {
+			return nil, excluded, fallingback
+		}
+	}
+	targets = makeIPPorts(h.resolver, filtered, target, maybeIncludeOrig, limit)
+	return targets, excluded, fallingback
+}
+
 // oneRealIPPort returns the first valid AddrPort from realips, or origipp if none are valid.
 func (h *baseHandler) oneRealIPPort(realips []netip.Addr, origipp netip.AddrPort, maybeIncludeOrig bool) netip.AddrPort {
 	if first := makeIPPorts(h.resolver, realips, origipp, maybeIncludeOrig, 1); len(first) > 0 {
