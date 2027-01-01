@@ -9,6 +9,7 @@ package ipn
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/celzero/firestack/intra/ipn/multihost"
@@ -271,4 +272,111 @@ func TestMakeWgTunSyncInitMatchesHandleLocal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func nicAddrSet(s *stack.Stack) ([]string, bool) {
+	addrs := s.AllAddresses()[wgnic]
+	out := make([]string, 0, len(addrs))
+	hasBroadcast := false
+	for _, pa := range addrs {
+		if pa.AddressWithPrefix.Address == header.IPv4Broadcast {
+			hasBroadcast = true
+			continue
+		}
+		out = append(out, pa.AddressWithPrefix.String())
+	}
+	slices.Sort(out)
+	return out, hasBroadcast
+}
+
+func hasDefaultRoute(s *stack.Stack, dst tcpip.Subnet) bool {
+	for _, r := range s.GetRouteTable() {
+		if r.NIC == wgnic && r.Destination == dst {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSetRoutesRemovesMultipleAddresses(t *testing.T) {
+	wt := newTestWgTun(t, true)
+
+	initial := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.2/24"),
+		netip.MustParsePrefix("10.0.1.2/24"),
+		netip.MustParsePrefix("fd00::2/64"),
+		netip.MustParsePrefix("fd00:1::2/64"),
+	}
+	if err := wt.setRoutes(initial); err != nil {
+		t.Fatalf("initial setRoutes failed: %v", err)
+	}
+	wantInitial := []string{"10.0.0.2/24", "10.0.1.2/24", "fd00:1::2/64", "fd00::2/64"}
+	if got, hasBcast := nicAddrSet(wt.stack); !slices.Equal(got, wantInitial) || !hasBcast {
+		t.Fatalf("initial addrs mismatch: got %v (broadcast=%t), want %v (broadcast=true)", got, hasBcast, wantInitial)
+	}
+
+	replacement := []netip.Prefix{
+		netip.MustParsePrefix("10.0.2.2/24"),
+		netip.MustParsePrefix("fd00:2::2/64"),
+	}
+	if err := wt.setRoutes(replacement); err != nil {
+		t.Fatalf("replacement setRoutes failed: %v", err)
+	}
+	wantReplacement := []string{"10.0.2.2/24", "fd00:2::2/64"}
+	if got, hasBcast := nicAddrSet(wt.stack); !slices.Equal(got, wantReplacement) || !hasBcast {
+		t.Fatalf("expected all previous v4/v6 addresses removed (broadcast preserved); got %v (broadcast=%t), want %v (broadcast=true)", got, hasBcast, wantReplacement)
+	}
+}
+
+func TestSetRoutesClearsStickyFamilyFlagsAndRoutes(t *testing.T) {
+	wt := newTestWgTun(t, true)
+
+	assertState := func(step string, wantV4, wantV6 bool, wantAddrs []string) {
+		t.Helper()
+		if got := wt.hasV4.Load(); got != wantV4 {
+			t.Fatalf("%s: hasV4=%t, want %t", step, got, wantV4)
+		}
+		if got := wt.hasV6.Load(); got != wantV6 {
+			t.Fatalf("%s: hasV6=%t, want %t", step, got, wantV6)
+		}
+		if got := hasDefaultRoute(wt.stack, header.IPv4EmptySubnet); got != wantV4 {
+			t.Fatalf("%s: IPv4EmptySubnet route present=%t, want %t", step, got, wantV4)
+		}
+		if got := hasDefaultRoute(wt.stack, header.IPv6EmptySubnet); got != wantV6 {
+			t.Fatalf("%s: IPv6EmptySubnet route present=%t, want %t", step, got, wantV6)
+		}
+		if got, hasBcast := nicAddrSet(wt.stack); !slices.Equal(got, wantAddrs) || !hasBcast {
+			t.Fatalf("%s: addrs=%v (broadcast=%t), want %v (broadcast=true)", step, got, hasBcast, wantAddrs)
+		}
+	}
+
+	// Dual-stack -> IPv4-only must clear hasV6 and remove IPv6EmptySubnet route.
+	if err := wt.setRoutes([]netip.Prefix{
+		netip.MustParsePrefix("10.0.0.2/24"),
+		netip.MustParsePrefix("fd00::2/64"),
+	}); err != nil {
+		t.Fatalf("dual-stack setRoutes failed: %v", err)
+	}
+	assertState("dual-stack", true, true, []string{"10.0.0.2/24", "fd00::2/64"})
+
+	if err := wt.setRoutes([]netip.Prefix{
+		netip.MustParsePrefix("10.0.1.2/24"),
+	}); err != nil {
+		t.Fatalf("v4-only setRoutes failed: %v", err)
+	}
+	assertState("v4-only", true, false, []string{"10.0.1.2/24"})
+
+	// IPv4-only -> IPv6-only must clear hasV4 and remove IPv4EmptySubnet route.
+	if err := wt.setRoutes([]netip.Prefix{
+		netip.MustParsePrefix("fd00:1::2/64"),
+	}); err != nil {
+		t.Fatalf("v6-only setRoutes failed: %v", err)
+	}
+	assertState("v6-only", false, true, []string{"fd00:1::2/64"})
+
+	// IPv6-only -> empty must clear both flags and remove both default routes.
+	if err := wt.setRoutes(nil); err != nil {
+		t.Fatalf("empty setRoutes failed: %v", err)
+	}
+	assertState("empty", false, false, []string{})
 }

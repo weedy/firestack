@@ -1083,14 +1083,20 @@ func makeWgTun(pctx context.Context, id, cfg string, ctl protect.Controller, px 
 func (t *wgtun) setRoutes(ifaddrs []netip.Prefix) error {
 	has4, has6 := false, false
 	processed := make(map[netip.Prefix]bool)
-	// clear existing addresses
-	if addr4, err := t.stack.GetMainNICAddress(wgnic, ipv4.ProtocolNumber); err == nil {
-		log.I("proxy: wg: %s replacing permanent addr4(%d) %v", t.tag(), wgnic, addr4.Address)
-		t.stack.RemoveAddress(wgnic, addr4.Address)
-	}
-	if addr6, err := t.stack.GetMainNICAddress(wgnic, ipv6.ProtocolNumber); err == nil {
-		log.I("proxy: wg: %s replacing permanent addr6(%d) %v", t.tag(), wgnic, addr6.Address)
-		t.stack.RemoveAddress(wgnic, addr6.Address)
+	// Clear all existing permanent IPv4 and IPv6 addresses on wgnic, not just
+	// the single primary address per family returned by GetMainNICAddress.
+	// Preserve gVisor's internal IPv4 limited broadcast address (255.255.255.255).
+	for _, pa := range t.stack.AllAddresses()[wgnic] {
+		if pa.Protocol != ipv4.ProtocolNumber && pa.Protocol != ipv6.ProtocolNumber {
+			continue
+		}
+		if pa.AddressWithPrefix.Address == header.IPv4Broadcast {
+			continue
+		}
+		log.I("proxy: wg: %s removing permanent addr(%d proto=%d) %v", t.tag(), wgnic, pa.Protocol, pa.AddressWithPrefix.Address)
+		if err := t.stack.RemoveAddress(wgnic, pa.AddressWithPrefix.Address); err != nil {
+			log.W("proxy: wg: %s remove addr(%d) %v: %v", t.tag(), wgnic, pa.AddressWithPrefix.Address, err)
+		}
 	}
 	for _, ipnet := range ifaddrs {
 		ip := ipnet.Addr()
@@ -1127,7 +1133,7 @@ func (t *wgtun) setRoutes(ifaddrs []netip.Prefix) error {
 		log.I("proxy: wg: %s added (v4? %t) ifaddr(%v)", t.tag(), has4, ap)
 	}
 
-	if has4 || t.hasV4.Load() {
+	if has4 {
 		t.hasV4.Store(true)
 		t.stack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: wgnic})
 	} else {
@@ -1136,7 +1142,7 @@ func (t *wgtun) setRoutes(ifaddrs []netip.Prefix) error {
 			return r.Destination == header.IPv4EmptySubnet && r.NIC == wgnic
 		})
 	}
-	if has6 || t.hasV6.Load() {
+	if has6 {
 		t.hasV6.Store(true)
 		t.stack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: wgnic})
 	} else {
