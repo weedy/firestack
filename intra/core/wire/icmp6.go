@@ -163,14 +163,8 @@ func checksumBytes(buf []byte, initial uint16) uint16 {
 
 	v := uint32(initial)
 
-	odd := len(buf)%2 == 1
-	if odd {
-		v += uint32(buf[0])
-		buf = buf[1:]
-	}
-
 	n := len(buf)
-	odd = n&1 != 0
+	odd := n&1 != 0
 	if odd {
 		n--
 		v += uint32(buf[n]) << 8
