@@ -179,6 +179,9 @@ func udpForwarder(who string, s *stack.Stack, h GUDPConnHandler) *udp.Forwarder 
 			delete(inFlight, id)
 			mu.Unlock()
 		}
+		// Release the dedupe slot on every return path (including panics
+		// inside makeGUDPConn/Establish).
+		defer landed()
 
 		gc := makeGUDPConn(who, s, req, src, dst)
 
@@ -208,24 +211,24 @@ func udpForwarder(who string, s *stack.Stack, h GUDPConnHandler) *udp.Forwarder 
 				who, err, src, dst)
 		}
 		if !retryLateConnect && err != nil {
-			// endpoint not registered; release the dedupe slot (no
-			// goroutine depends on it) and notify the handler off the
-			// processor goroutine: h.Error may block on onFlow (up to
-			// onFlowTimeout) and would otherwise block this processor.
-			defer landed()
+			// endpoint not registered; the deferred landed() releases the
+			// dedupe slot (no goroutine depends on it) and notifies the
+			// handler off the processor goroutine: h.Error may block on
+			// onFlow (up to onFlowTimeout) and would otherwise block this
+			// processor.
 			core.Go("ns.udp.err."+src.String(), func() { h.Error(gc, src, dst, err) })
 			return false // not handled
 		}
 
 		// endpoint registered; the dedupe slot is no longer needed (later
 		// packets of this flow are delivered to the endpoint, not the
-		// forwarder). Offload the (potentially blocking) handler --
-		// onFlow, ProxyTo dials, muxTable.associate etc. -- off the
-		// netstack processor goroutine: gvisor calls the UDP forwarder
-		// handler inline (unlike TCP, which is launched via `go`), so a
-		// stuck dial here would wedge packet delivery for every flow
-		// hashed to this processor, stalling egress (WritePackets).
-		defer landed()
+		// forwarder) and will be released by the deferred landed(). Offload
+		// the (potentially blocking) handler -- onFlow, ProxyTo dials,
+		// muxTable.associate etc. -- off the netstack processor goroutine:
+		// gvisor calls the UDP forwarder handler inline (unlike TCP, which
+		// is launched via `go`), so a stuck dial here would wedge packet
+		// delivery for every flow hashed to this processor, stalling egress
+		// (WritePackets).
 		core.Go("ns.udp.fwd."+src.String(), func() {
 			handle(h, gc, src, dst, demux) // gc may be connected
 		})
