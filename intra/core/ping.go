@@ -134,8 +134,9 @@ func Echo(pc net.PacketConn, pkt []byte, dst net.Addr, v4 bool) (reply []byte, f
 	}
 
 	extend(pc)
-	n, from, err = pc.ReadFrom(pkt)
-	reply = pkt[:n] // trunc
+	rbuf := make([]byte, max(len(pkt), 64))
+	n, from, err = pc.ReadFrom(rbuf)
+	reply = rbuf[:n] // trunc
 
 	logev(err)("core: icmp: ingress: read(<= %v / %v) ping done; done %d; err? %v",
 		dst, from, n, err)
