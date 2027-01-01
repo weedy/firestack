@@ -505,6 +505,13 @@ func (w *wgproxy) update(id, txt string) (ok bool) {
 		return anew
 	}
 
+	// HandleLocal is immutable on the gVisor stack; if ExperimentalWireGuard changed
+	// since this tunnel was created, force recreation instead of reusing the stack.
+	if wantHandleLocal := !settings.ExperimentalWireGuard.Load(); w.stack != nil && w.stack.HandleLocal() != wantHandleLocal {
+		log.W("proxy: wg: update(%s<>%s): failed; HandleLocal %t != %t; recreating tunnel", id, w.who(), w.stack.HandleLocal(), wantHandleLocal)
+		return anew
+	}
+
 	// str copy: go.dev/play/p/eO814kGGNtO
 	cptxt := strings.Clone(txt)
 	opts, err := wgIfConfigOf(w.id, &cptxt)
@@ -952,6 +959,16 @@ func (w *wgtun) viaStatus() (s string) {
 }
 
 func (t *wgtun) maybeSpoof(spoof bool) {
+	if t.stack == nil {
+		return
+	}
+	// gVisor's HandleLocal is immutable after stack creation. Enabling promiscuous
+	// mode on a HandleLocal stack causes gVisor to materialize a temporary address
+	// endpoint for every inbound source IP and drop packets as InvalidSourceAddressesReceived.
+	if spoof && t.stack.HandleLocal() {
+		log.E("proxy: wg: %s refusing spoofing/promiscuous mode on HandleLocal stack; HandleLocal is immutable and promiscuous mode would drop inbound packets as InvalidSourceAddressesReceived", t.tag())
+		return
+	}
 	log.I("proxy: wg: %s spoofing? %t", t.tag(), spoof)
 	// github.com/xjasonlyu/tun2socks/blob/31468620e/core/stack.go#L80
 	_ = t.stack.SetSpoofing(wgnic, spoof)
@@ -1030,7 +1047,19 @@ func makeWgTun(pctx context.Context, id, cfg string, ctl protect.Controller, px 
 		return nil, fmt.Errorf("wg: %s create nic: %v", t.who(), err)
 	}
 
+	// Apply initial spoofing/promiscuous and reverser configuration synchronously
+	// before queuing EventUp so startup never races ForeverFlow.On's async goroutine.
+	t.maybeSpoof(allowIncoming)
+	t.setupReverserIfNeeded(allowIncoming)
+
+	// Keep listening for live changes while skipping the redundant initial replay
+	// emitted asynchronously by ForeverFlow.On.
+	var lastAllow atomic.Bool
+	lastAllow.Store(allowIncoming)
 	settings.ExperimentalWireGuard.On(ctx, func(yn bool) {
+		if lastAllow.Swap(yn) == yn {
+			return
+		}
 		t.maybeSpoof(yn)
 		t.setupReverserIfNeeded(yn)
 	})
