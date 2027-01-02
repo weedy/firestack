@@ -585,9 +585,9 @@ func TestCrossUIDPreOnFlowIsolation(t *testing.T) {
 
 func TestTCPHappyEyeballsFalsePreDrop(t *testing.T) {
 	useFilterBlockMode(t)
-	prevHE := settings.HappyEyeballs.Swap(false)
+	prevProto := settings.IPProto.Swap(settings.IP4)
 	t.Cleanup(func() {
-		settings.HappyEyeballs.Store(prevHE)
+		settings.IPProto.Swap(prevProto)
 	})
 
 	now := time.Unix(1700005000, 0)
