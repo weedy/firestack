@@ -596,6 +596,26 @@ func (t *transport) httpClientsFor(pid string) (c3, c *http.Client, p ipn.Proxy,
 	}
 	t.pxcmu.RUnlock()
 
+	if p != nil && !core.IsNil(p) {
+		stale := p.Status() == ipn.END
+		if !stale && !core.IsNil(t.proxies) {
+			cur, perr := t.proxies.ProxyFor(key)
+			stale = perr != nil || cur == nil || core.IsNil(cur) || cur != p
+		}
+		if stale {
+			var oldC *http.Client
+			var oldC3 *http.Client
+			t.pxcmu.Lock()
+			if curtr := t.pxclients[key]; curtr == pxtr {
+				oldC, oldC3 = curtr.c, curtr.c3
+				delete(t.pxclients, key)
+			}
+			t.pxcmu.Unlock()
+			closeIdleClients(oldC, oldC3)
+			c, c3, p = nil, nil, nil
+		}
+	}
+
 	if p == nil || core.IsNil(p) {
 		p, err = t.prepare(key)
 		if err != nil || p == nil || core.IsNil(p) {
