@@ -377,7 +377,12 @@ func (g *GTCPConn) SetWriteDeadline(t time.Time) error {
 // Abort aborts the connection by sending a RST segment.
 func (g *GTCPConn) Abort() {
 	g.complete(true) // complete if needed
-	go core.Close(g.conn())
+	if c := g.conn(); c != nil {
+		go func() {
+			_ = c.SetLinger(0)
+			_ = c.Close()
+		}()
+	}
 }
 
 func (g *GTCPConn) Close() error {
