@@ -95,6 +95,24 @@ func (rw rwext) SyscallConn() (syscall.RawConn, error) {
 	return nil, syscall.EINVAL
 }
 
+// CloseRead implements half-close for reads, delegating to the underlying conn
+// when supported and falling back to Close otherwise.
+func (rw rwext) CloseRead() error {
+	if c, ok := rw.Unwrap().(interface{ CloseRead() error }); ok {
+		return c.CloseRead()
+	}
+	return rw.Close()
+}
+
+// CloseWrite implements half-close for writes, delegating to the underlying conn
+// when supported and falling back to Close otherwise.
+func (rw rwext) CloseWrite() error {
+	if c, ok := rw.Unwrap().(interface{ CloseWrite() error }); ok {
+		return c.CloseWrite()
+	}
+	return rw.Close()
+}
+
 func (rw rwext) deadlines() (r, w uint32) {
 	dopt := settings.GetDialerOpts()
 	// -ve ints go higher than 2^31 w/ uint: go.dev/play/p/Rrqk_V8a7W0
