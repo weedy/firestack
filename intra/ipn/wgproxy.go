@@ -276,6 +276,16 @@ func (w *wgproxy) OnProtoChange(lp LinkProps) (string, bool) {
 	return "", false // do not re-add this refreshed wg
 }
 
+// shouldSendPing reports whether a WireGuard keepalive ping should be sent
+// given the previous ping timestamp (then) and current time (now) in ms.
+// Returns send=true when never sent (then == 0) or at least pingThresholdMillis
+// has elapsed since then; recent is true only when a prior ping is within the window.
+func shouldSendPing(then, now int64) (send, recent bool) {
+	neversent := then == 0
+	recent = !neversent && now-then < pingThresholdMillis
+	return neversent || !recent, recent
+}
+
 // Ping implements Proxy
 // As backpressure, pings are sent once in a 5s period.
 func (w *wgproxy) Ping() bool {
@@ -293,8 +303,8 @@ func (w *wgproxy) Ping() bool {
 	now := now()
 	then := w.latestPing.Load()
 	neversent := then == 0
-	recent := then+pingThresholdMillis < now
-	if (neversent || !recent) && w.latestPing.CompareAndSwap(then, now) {
+	send, recent := shouldSendPing(then, now)
+	if send && w.latestPing.CompareAndSwap(then, now) {
 		// keepalive are empty packets but always padded to 16 bytes
 		// github.com/bepass-org/warp-plus/blob/12269c2761/wireguard/device/noise-protocol.go#L67
 		// github.com/wireguard/wireguard-go/blob/12269c2761/wireguard/device/send.go#L543
@@ -304,7 +314,7 @@ func (w *wgproxy) Ping() bool {
 		return true
 	} else {
 		log.VV("proxy: wg: %s ping: skipped; soon? %t / neversent? %t / concurrent %d; via OK? %t",
-			w.tag(), !recent, neversent, then, viaOK)
+			w.tag(), recent, neversent, then, viaOK)
 	}
 	return false
 }

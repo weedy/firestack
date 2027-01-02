@@ -12,8 +12,14 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
+	"github.com/celzero/firestack/intra/dialers"
 	"github.com/celzero/firestack/intra/ipn/wg"
+	"github.com/miekg/dns"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
 func TestUnmapLocal464(t *testing.T) {
@@ -160,5 +166,113 @@ func TestWgtunListenerIgnoresFamilyMismatch(t *testing.T) {
 
 	if got := h.status.Load(); got != TKO {
 		t.Fatalf("status after real dial error = %s, want %s", pxstatus(got), pxstatus(TKO))
+	}
+}
+
+func TestShouldSendPing(t *testing.T) {
+	const base int64 = 100_000
+	tests := []struct {
+		name       string
+		then       int64
+		now        int64
+		wantSend   bool
+		wantRecent bool
+	}{
+		{
+			name:       "never sent",
+			then:       0,
+			now:        base,
+			wantSend:   true,
+			wantRecent: false,
+		},
+		{
+			name:       "elapsed under 5s",
+			then:       base,
+			now:        base + pingThresholdMillis - 1,
+			wantSend:   false,
+			wantRecent: true,
+		},
+		{
+			name:       "elapsed exactly 5s",
+			then:       base,
+			now:        base + pingThresholdMillis,
+			wantSend:   true,
+			wantRecent: false,
+		},
+		{
+			name:       "elapsed over 5s",
+			then:       base,
+			now:        base + pingThresholdMillis + 1,
+			wantSend:   true,
+			wantRecent: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSend, gotRecent := shouldSendPing(tc.then, tc.now)
+			if gotSend != tc.wantSend || gotRecent != tc.wantRecent {
+				t.Fatalf("shouldSendPing(%d, %d) = (send=%v, recent=%v), want (send=%v, recent=%v)",
+					tc.then, tc.now, gotSend, gotRecent, tc.wantSend, tc.wantRecent)
+			}
+		})
+	}
+}
+
+type stubIPMapper struct {
+	addrs []netip.Addr
+}
+
+func (s *stubIPMapper) Lookup(_ *dns.Msg, _ string, _ ...string) (*dns.Msg, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (s *stubIPMapper) LookupNetIP(_ context.Context, _, _, _ string, _ ...string) ([]netip.Addr, error) {
+	return s.addrs, nil
+}
+
+func TestWgtunDialDisconfirmsOriginalNAT64OnFailure(t *testing.T) {
+	const host = "nat64-wg.example.com"
+	nat64 := netip.MustParseAddr("64:ff9b::1.2.3.4")
+
+	dialers.Clear()
+	dialers.Mapper(&stubIPMapper{addrs: []netip.Addr{nat64}})
+	defer func() {
+		dialers.Mapper(nil)
+		dialers.Clear()
+	}()
+
+	if _, ok := dialers.New(host, []string{nat64.String()}); !ok {
+		t.Fatalf("failed to seed dialers IPSet for %s", host)
+	}
+	dialers.Confirm(host, nat64)
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if dialers.Confirmed(host) == nat64 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := dialers.Confirmed(host); got != nat64 {
+		t.Fatalf("setup: dialers.Confirmed(%q) = %v, want %v", host, got, nat64)
+	}
+
+	h := newTestWgtun(true, false)
+	h.stack = stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	defer h.stack.Close()
+
+	conn, err := h.dial(context.Background(), "tcp", "", host+":443")
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatalf("expected nil conn on unrouted stack, got %v", conn)
+	}
+	if err == nil {
+		t.Fatalf("expected dial error on unrouted stack, got nil")
+	}
+	if got := dialers.Confirmed(host); got.IsValid() {
+		t.Fatalf("dialers.Confirmed(%q) = %v after dial failure, want invalid/zero (original NAT64 not disconfirmed)", host, got)
 	}
 }

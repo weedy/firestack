@@ -334,6 +334,9 @@ func (t *rtunnel) SetLinkAndRoutes2(fd, tunmtu, linkmtu, engine int) error {
 	mtudiff := t.linkmtu.Swap(mtu32) != mtu32
 	l3 := settings.L3(engine)
 	l3diff := dialers.IPProtos(l3)
+	// Clear ipmap, dialer-id pins, and desync cache on link/route changes so
+	// stale NAT64 or previous-network entries are not reused.
+	dialers.Clear()
 
 	err := tunnel.SetLinkAndRoutes(fd, tunmtu, engine) // route is always dual-stack
 
@@ -381,6 +384,9 @@ func (t *rtunnel) Restart(fd, linkmtu, tunmtu, engine int) error {
 	dualstack := settings.IP46
 	l3 := settings.L3(engine)
 	l3diff := dialers.IPProtos(l3)
+	// Clear ipmap, dialer-id pins, and desync cache on tunnel restart so
+	// stale NAT64 or previous-network entries are not reused.
+	dialers.Clear()
 
 	old := t.t.Load()
 	old.Disconnect() // could have been disconnected by the client already

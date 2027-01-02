@@ -149,17 +149,22 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 		return nil, &net.OpError{Op: "dial", Err: reserr}
 	}
 
-	var addrs []netip.AddrPort
+	type dialTarget struct {
+		orig netip.Addr
+		dst  netip.AddrPort
+	}
+	var addrs []dialTarget
 	for _, ip := range allAddrs {
-		ip = ip.Unmap()
-		if v4, wasLocal464 := unmapLocal464(ip); wasLocal464 {
+		orig := ip.Unmap()
+		ip = orig
+		if v4, wasLocal464 := unmapLocal464(orig); wasLocal464 {
 			if !v4.IsValid() {
 				continue
 			}
 			ip = v4
 		}
 		if (ip.Is4() && acceptV4) || (ip.Is6() && acceptV6) {
-			addrs = append(addrs, netip.AddrPortFrom(ip, uint16(port)))
+			addrs = append(addrs, dialTarget{orig: orig, dst: netip.AddrPortFrom(ip, uint16(port))})
 		}
 	}
 	if len(addrs) == 0 && len(allAddrs) != 0 {
@@ -175,7 +180,8 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 	}
 
 	var errs error
-	for i, raddr := range addrs {
+	for i, tgt := range addrs {
+		raddr := tgt.dst
 		laddr := laddr6 // laddr6 may be invalid
 		if raddr.Addr().Is4() {
 			laddr = laddr4 // laddr4 may be invalid
@@ -199,7 +205,12 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 			dialers.Confirm(host, raddr.Addr())
 			return c, nil
 		}
-		dialers.Disconfirm(host, raddr.Addr())
+		// Disconfirm the pre-unmapLocal464 address (e.g. 64:ff9b::...) as well as
+		// the dialed address when they differ, so stale NAT64 entries are cleared.
+		dialers.Disconfirm(host, tgt.orig)
+		if tgt.orig != raddr.Addr() {
+			dialers.Disconfirm(host, raddr.Addr())
+		}
 		errs = core.JoinErr(errs, err)
 	}
 	errs = core.OneErr(errs, errMissingAddress)
