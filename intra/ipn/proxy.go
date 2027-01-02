@@ -433,6 +433,10 @@ func Reaches(p Proxy, urlOrHostPortOrIPPortCsv string, protos ...string) bool {
 			on = 80
 		}
 		if len(h) > 0 { // x may be ip, host
+			if ip, err := netip.ParseAddr(h); err == nil {
+				ipps = append(ipps, netip.AddrPortFrom(ip.Unmap(), uint16(on)))
+				continue
+			}
 			ips, err := dialers.Resolve(h, dnsid)
 			if err != nil || len(ips) <= 0 {
 				// resolution over dnsid failed or yielded no addrs;

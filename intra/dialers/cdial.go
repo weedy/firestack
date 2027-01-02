@@ -157,6 +157,15 @@ func commondial2[D rdials, C rconns](d D, network, laddr, raddr string, connect 
 	dontretry := ips.OneIPOnly() // just one IP, no retries possible
 	confirmed := ips.Confirmed() // may be zeroaddr
 	confirmedIPOK := ipMatchesNetwork(confirmed, network)
+	// On unconstrained networks, do not dial a stale confirmed IP whose family
+	// is currently disabled (e.g. a NAT64 64:ff9b:: address when !Use6()).
+	// Preserve OneIPOnly (dontretry) fail-open behavior.
+	if confirmedIPOK && !dontretry {
+		if only4, only6 := networkFamily(network); !only4 && !only6 {
+			c := confirmed.Unmap()
+			confirmedIPOK = (c.Is4() && Use4()) || (c.Is6() && Use6())
+		}
+	}
 
 	defer func() {
 		dur := time.Since(start)
@@ -232,6 +241,9 @@ func commondial2[D rdials, C rconns](d D, network, laddr, raddr string, connect 
 				log.I("commondial: ip %s works for %s", ip, remote)
 				return conn, nil
 			}
+			// Disconfirm failed candidates so stale entries (e.g. NAT64 64:ff9b::)
+			// accumulate failures and trigger IPSet clear + DNS renewal.
+			ips.Disconfirm(ip)
 			errs = core.JoinErr(errs, err)
 			logwd(err)("commondial: ip %s for %s failed; err %v", ip, remote, err)
 		} else {

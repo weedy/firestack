@@ -276,6 +276,16 @@ func (w *wgproxy) OnProtoChange(lp LinkProps) (string, bool) {
 	return "", false // do not re-add this refreshed wg
 }
 
+// shouldSendPing reports whether a WireGuard keepalive ping should be sent
+// given the previous ping timestamp (then) and current time (now) in ms.
+// Returns send=true when never sent (then == 0) or at least pingThresholdMillis
+// has elapsed since then; recent is true only when a prior ping is within the window.
+func shouldSendPing(then, now int64) (send, recent bool) {
+	neversent := then == 0
+	recent = !neversent && now-then < pingThresholdMillis
+	return neversent || !recent, recent
+}
+
 // Ping implements Proxy
 // As backpressure, pings are sent once in a 5s period.
 func (w *wgproxy) Ping() bool {
@@ -293,8 +303,8 @@ func (w *wgproxy) Ping() bool {
 	now := now()
 	then := w.latestPing.Load()
 	neversent := then == 0
-	recent := then+pingThresholdMillis < now
-	if (neversent || !recent) && w.latestPing.CompareAndSwap(then, now) {
+	send, recent := shouldSendPing(then, now)
+	if send && w.latestPing.CompareAndSwap(then, now) {
 		// keepalive are empty packets but always padded to 16 bytes
 		// github.com/bepass-org/warp-plus/blob/12269c2761/wireguard/device/noise-protocol.go#L67
 		// github.com/wireguard/wireguard-go/blob/12269c2761/wireguard/device/send.go#L543
@@ -304,7 +314,7 @@ func (w *wgproxy) Ping() bool {
 		return true
 	} else {
 		log.VV("proxy: wg: %s ping: skipped; soon? %t / neversent? %t / concurrent %d; via OK? %t",
-			w.tag(), !recent, neversent, then, viaOK)
+			w.tag(), recent, neversent, then, viaOK)
 	}
 	return false
 }
@@ -1971,6 +1981,15 @@ func (h *wgtun) listener(op wg.PktDir, err error) (ended bool) {
 		return
 	}
 
+	if op == wg.Con && errors.Is(err, errNoSuitableAddress) {
+		// Local target-family mismatch (e.g. IPv6 dial on v4-only WG);
+		// do not poison tunnel health status (TOK => TKO).
+		if log.Verbose {
+			log.V("wg: %s listener: %s; status %s; ignoring family mismatch: %v", h.tag(), op, pxstatus(cur), err)
+		}
+		return
+	}
+
 	why := ""
 
 	defer func() {
@@ -1980,9 +1999,15 @@ func (h *wgtun) listener(op wg.PktDir, err error) (ended bool) {
 		if !updatedlatest {
 			updatedlatest = h.status.CompareAndSwap(cur, s)
 		}
-		if log.Debug || !updatedlatest {
-			logeif(!updatedlatest)("wg: %s listener: %s; status %s => %s; transition? %t, statusupdated? %t, why: %s",
-				h.tag(), op, pxstatus(cur), pxstatus(s), cur != s, !updatedlatest, why)
+		if !updatedlatest {
+			log.E("wg: %s listener: %s; status %s => %s; transition? %t, statusupdated? %t, why: %s",
+				h.tag(), op, pxstatus(cur), pxstatus(s), cur != s, updatedlatest, why)
+		} else if cur != s {
+			log.D("wg: %s listener: %s; status %s => %s; transition? %t, why: %s",
+				h.tag(), op, pxstatus(cur), pxstatus(s), true, why)
+		} else if log.Verbose {
+			log.VV("wg: %s listener: %s; status %s => %s; transition? %t, why: %s",
+				h.tag(), op, pxstatus(cur), pxstatus(s), false, why)
 		}
 	}()
 

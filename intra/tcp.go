@@ -389,7 +389,6 @@ func (h *tcpHandler) End() {
 	h.baseHandler.End()
 	h.preDrop.clear()
 }
-
 func (h *tcpHandler) trackExitNat64(cid string, c net.Conn) {
 	if h == nil || len(cid) == 0 || c == nil || core.IsNil(c) {
 		return
