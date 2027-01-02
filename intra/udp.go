@@ -259,16 +259,16 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	// not dial both the nat64 target ([64:ff9b:1:fffe::22a0:6f91]:80) and the de-natted
 	// target ([34.160.111.145:80]); indeed, the former wouldn't dial anywhere as it
 	// doesn't exist outside of firestack's tunnel).
-	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
-
-	filtered, excluded, fallingback := h.filterFamilyForDialingWithFailSafe(realips)
-	actualTargets := makeIPPorts(h.resolver, filtered, target, !undidAlg && !targetIsLocalNat64, 0)
+	// Stage 1 (Canonicalize): keep real IPv4/IPv6 candidates as-is with NO carrier X46 synthesis yet.
+	targetIsLocalNat64 := isLocalNat64(h.resolver, target.Addr())
+	seedTargets := canonicalizeCandidates(realips, target, undidAlg, targetIsLocalNat64)
 	cid, uid, _, pids := h.judge(res, domains, target.String())
 
-	if len(actualTargets) <= 0 { // unlikely
-		actualTargets = []netip.AddrPort{target}
+	firstAddr := target.Addr()
+	if len(seedTargets) > 0 {
+		firstAddr = seedTargets[0].Addr()
 	}
-	smm = udpSummary(cid, uid, src.Addr(), actualTargets[0].Addr())
+	smm = udpSummary(cid, uid, src.Addr(), firstAddr)
 
 	if h.status.Load() == HDLEND {
 		err = log.EE4(cid, "udp: connect: %s [%s] %v => %v, end", cid, uid, src, target)
@@ -307,6 +307,13 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	}
 	if flushed := h.fg.clearAllowed(uid, h.proto, src, origTarget); flushed != nil {
 		h.queueCoalescedSummary(flushed)
+	}
+
+	if len(seedTargets) <= 0 {
+		// Fail closed on poisoned/empty Local464 targets (never dial 64:ff9b:1:fffe::/96).
+		log.W4(cid, "udp: connect: %s [%s] no real targets for %s (localnat64? %t)",
+			cid, uid, target, targetIsLocalNat64)
+		return nil, smm, errUdpNoTarget
 	}
 
 	// connect gconn right away, since we assume a duplex-stream from here on
@@ -358,45 +365,88 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		} // else: mxr will dial this conn with a different pid
 	}
 
-	if log.Verbose {
-		log.V4(cid, "udp: connect: %s [%s] proxying %s => %s [%v]; pids: %s, mux? %t / fwd? %t / localnat64? %t / excluded? %v",
-			cid, uid, src, target, actualTargets, pids, mux, canportfwd, targetIsLocalNat64, excluded)
-	}
+	// Stage 2 (Policy & ProxyTo): select proxy using canonicalized real destination BEFORE X46 synthesis.
+	var selectedSeed netip.AddrPort
+	for i, seedDst := range seedTargets {
+		px, err = h.prox.ProxyTo(cid, seedDst, "udp", uid, pids)
+		selectedSeed = seedDst
 
-	// note: fake-dns-ips shouldn't be un-nated / un-alg'd
-	for i, dstipp := range actualTargets {
-		rttstart := time.Now()
-
-		px, err = h.prox.ProxyTo(cid, dstipp, "udp", uid, pids)
-
-		// TODO: wait to break circular route after going through all actualTargets?
+		// TODO: wait to break circular route after going through all seedTargets?
 		if errors.Is(err, ipn.ErrCircularRoute) {
-			log.I4(cid, "udp: dial: loop: break1 #%d: %s circular route; dst(%s) for %s; exiting...", i, cid, dstipp, uid)
+			log.I4(cid, "udp: dial: loop: break1 #%d: %s circular route; dst(%s) for %s; exiting...", i, cid, seedDst, uid)
 			// do not invoke ProxyTo (as it also pins dst to ipn.Exit)
 			// we only want to break "circular loop" just this one time.
 			px, err = h.prox.ProxyFor(ipn.Exit)
 		}
 
-		selectedTarget = dstipp
-
-		if err != nil || px == nil {
+		if err != nil || core.IsNil(px) {
 			log.W4(cid, "udp: connect: #%d: %s [%s] failed to get proxy from %v: %v", i, cid, uid, pids, err)
 			errs = err // disconnect if loop terminates
 			continue
 		}
+		break
+	}
 
-		smm.PID = pidstr(px) // last chosen proxy may yet emayrror out
+	if core.IsNil(px) {
+		if errs == nil {
+			errs = errUdpSetupConn
+		}
+		return nil, smm, errs
+	}
+
+	// Stage 3 (Proxy-scoped family filter & on-demand X46):
+	// Underlay proxies (Exit/unhopped Base) synthesize 64:ff9b::/96 on demand;
+	// overlay proxies (wg*, SOCKS5, HTTP, RPN) never receive carrier 64:ff9b::/96 targets.
+	actualTargets, excluded, fallingback := h.filterTargetsForProxy(px, realips, target, undidAlg, targetIsLocalNat64, 0)
+	if len(actualTargets) <= 0 {
+		log.W4(cid, "udp: connect: %s [%s] no targets after proxy(%s) filter for %s (localnat64? %t)",
+			cid, uid, pidstr(px), target, targetIsLocalNat64)
+		return nil, smm, errUdpNoTarget
+	}
+
+	if log.Verbose {
+		log.V4(cid, "udp: connect: %s [%s] proxying %s => %s [%v] via %s (seed: %s); pids: %s, mux? %t / fwd? %t / localnat64? %t / excluded? %v",
+			cid, uid, src, target, actualTargets, pidstr(px), selectedSeed, pids, mux, canportfwd, targetIsLocalNat64, excluded)
+	}
+
+	loopBroken := false
+	// note: fake-dns-ips shouldn't be un-nated / un-alg'd
+	for i := 0; i < len(actualTargets); i++ {
+		dstipp := actualTargets[i]
+		rttstart := time.Now()
+		selectedTarget = dstipp
+
+		smm.PID = pidstr(px) // last chosen proxy may yet error out
 		smm.RPID = ipn.ViaID(px)
 		smm.Target = selectedTarget.Addr().String() // may be invalid
 
-		if h.loopDetected(smm) {
+		if !loopBroken && h.loopDetected(smm) {
+			loopBroken = true
 			log.I4(cid, "udp: dial: loop: break2 #%d %s: %s => %v via %s for %s; exiting...", i, cid, src, selectedTarget, smm.PID, uid)
 			px, err = h.prox.ProxyTo(cid+"/loop", dstipp, "udp", uid, onlyExitPid)
-			smm.PID = ipn.Exit // last chosen proxy may yet emayrror out
+			if core.IsNil(px) || err != nil {
+				log.E4(cid, "udp: connect: #%d: %s [%s] failed to get proxy from %s: %v", i, cid, uid, smm.PID, err)
+				errs = err
+				continue
+			}
+			smm.PID = ipn.Exit
 			smm.RPID = ""
+			// Recompute targets cleanly for Exit so underlay X46 synthesis runs on demand.
+			exitTargets, exc, fb := h.filterTargetsForProxy(px, realips, target, undidAlg, targetIsLocalNat64, 0)
+			if len(exitTargets) <= 0 {
+				errs = errUdpNoTarget
+				break
+			}
+			actualTargets = exitTargets
+			excluded = exc
+			fallingback = fb
+			i = 0
+			dstipp = actualTargets[0]
+			selectedTarget = dstipp
+			smm.Target = selectedTarget.Addr().String()
 		}
 
-		if px == nil || err != nil { // unlikely
+		if core.IsNil(px) || err != nil { // unlikely
 			log.E4(cid, "udp: connect: #%d: %s [%s] failed to get proxy from %s: %v", i, cid, uid, smm.PID, err)
 			errs = err
 			continue
@@ -406,7 +456,12 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		canportfwd = portfwd && ipn.Remote(pxid)
 
 		if mux { // mux is not supported by all proxies (few like Exit, Base, WG support it)
-			pc, err = h.mux.associate(cid, pxid, uid, src, selectedTarget, px.Dialer().Announce, vendor(dmx), canportfwd)
+			d := px.Dialer()
+			if core.IsNil(d) {
+				err = errUdpSetupConn
+			} else {
+				pc, err = h.mux.associate(cid, pxid, uid, src, selectedTarget, d.Announce, vendor(dmx), canportfwd)
+			}
 		} else {
 			if log.Verbose {
 				log.VV4(cid, "udp: connect: #%d: attempt: %s [%s] proxy(%s) to dst(%s); mux? %t / fwd? %t",
