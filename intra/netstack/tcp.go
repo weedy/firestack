@@ -60,7 +60,8 @@ var _ core.TCPConn = (*GTCPConn)(nil)
 type GTCPConn struct {
 	o     string // owner
 	stack *stack.Stack
-	c     atomic.Pointer[gonet.TCPConn] // conn exposes TCP semantics atop endpoint
+	c     atomic.Pointer[gonet.TCPConn]  // conn exposes TCP semantics atop endpoint
+	ep    atomic.Pointer[tcpip.Endpoint] // underlying endpoint for RST abort (outbound)
 	src   netip.AddrPort                // local addr (remote addr in netstack)
 	dst   netip.AddrPort                // remote addr (local addr in netstack)
 	req   *tcp.ForwarderRequest         // egress request as a TCP state machine
@@ -260,6 +261,7 @@ func (g *GTCPConn) synack(complete bool) (rst bool, err error) {
 		} else {
 			keepalive(ep)
 			conn := gonet.NewTCPConn(wq, ep)
+			g.ep.Store(&ep)
 			g.c.Store(conn)
 		}
 	} else { // ingressing (process a conn into tun)
@@ -377,12 +379,22 @@ func (g *GTCPConn) SetWriteDeadline(t time.Time) error {
 // Abort aborts the connection by sending a RST segment.
 func (g *GTCPConn) Abort() {
 	g.complete(true) // complete if needed
-	if c := g.conn(); c != nil {
-		go func() {
-			_ = c.SetLinger(0)
-			_ = c.Close()
-		}()
+	c := g.conn()
+	if c == nil {
+		return
 	}
+	var ep tcpip.Endpoint
+	if p := g.ep.Load(); p != nil {
+		ep = *p
+	}
+	go func() {
+		if ep != nil {
+			// Force RST on close for established/closing states while keeping
+			// gonet.TCPConn.Close() idempotent (gVisor checks e.closed first).
+			ep.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true, Timeout: 0})
+		}
+		core.Close(c)
+	}()
 }
 
 func (g *GTCPConn) Close() error {
