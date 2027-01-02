@@ -61,14 +61,13 @@ func (rw rwext) Write(b []byte) (n int, err error) {
 
 // ReadFrom implements core.RetrierConn.
 func (rw rwext) ReadFrom(r io.Reader) (n int64, err error) {
-	switch c := rw.Unwrap().(type) {
-	case io.ReaderFrom:
-		// disable read and write deadlines for rw.Conn as
-		// io.ReaderFrom does not support io.Reader+io.Writer
-		// semantics which rwext relies on to extend deadlines.
-		rw.extendForever()
-		return c.ReadFrom(r)
-	default:
+	if rd, wd := rw.deadlines(); rd == 0 && wd == 0 {
+		if c, ok := rw.Unwrap().(io.ReaderFrom); ok {
+			// Only disable deadlines and delegate directly when no read/write
+			// deadline is active; otherwise core.Stream keeps rw.Write extending.
+			rw.extendForever()
+			return c.ReadFrom(r)
+		}
 	}
 	// nb: stream rw (which extends deadlines) not rw.Conn
 	return core.Stream(rw, r)
@@ -76,14 +75,13 @@ func (rw rwext) ReadFrom(r io.Reader) (n int64, err error) {
 
 // WriteTo implements core.RetrierConn.
 func (rw rwext) WriteTo(w io.Writer) (n int64, err error) {
-	switch c := rw.Unwrap().(type) {
-	case io.WriterTo:
-		// disable read and write deadlines for rw.Conn as
-		// io.WriterTo does not support io.Reader+io.Writer
-		// semantics which rwext relies on to extend deadlines.
-		rw.extendForever()
-		return c.WriteTo(w)
-	default:
+	if rd, wd := rw.deadlines(); rd == 0 && wd == 0 {
+		if c, ok := rw.Unwrap().(io.WriterTo); ok {
+			// Only disable deadlines and delegate directly when no read/write
+			// deadline is active; otherwise core.Stream keeps rw.Read extending.
+			rw.extendForever()
+			return c.WriteTo(w)
+		}
 	}
 	// nb: stream rw (which extends deadlines) not rw.Conn
 	return core.Stream(w, rw)
