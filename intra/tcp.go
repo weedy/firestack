@@ -428,11 +428,13 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	// Capture original pre-rewrite destination so flood-gate keys match
 	// pre-onFlow() shouldDropIngress(src, origTarget).
 	origTarget := target
-	h.maybeReplaceDest(res, &target)
+	if h.maybeReplaceDest(res, &target) {
+		realips = target.Addr().String()
+		undidAlg = false
+	}
 	// ref udp.go:Connect fn
 	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
 
-	// TODO: use res.IP only if set
 	filtered, excluded, fallingback := h.filterFamilyForDialingWithFailSafe(realips)
 	actualTargets := makeIPPorts(h.resolver, filtered, target, !undidAlg && !targetIsLocalNat64, 0)
 	cid, uid, _, pids := h.judge(res, domains, target.String())
@@ -481,9 +483,7 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		h.queueCoalescedSummary(flushed)
 	}
 
-	is6 := target.Addr().Is6() || src.Addr().Is6()
 	happyeyeballs := settings.HappyEyeballs()
-	delayForHappyEyeballs := happyeyeballs && is6
 
 	if isAnyBasePid(pids) && h.isDNS(target) { // see udp.go:Connect
 		synack, synackerr := h.handshakeIfNeededOrClose(gconn, smm)
@@ -545,7 +545,8 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 			continue
 		}
 
-		if cont, err = h.handle(px, gconn, src, dstipp, delayForHappyEyeballs, smm); err == nil {
+		errOnNoRoute := happyeyeballs && dstipp.Addr().Unmap().Is6()
+		if cont, err = h.handle(px, gconn, src, dstipp, errOnNoRoute, smm); err == nil {
 			return allow // smm instead queued by handle() => forward()
 		} else {
 			end := time.Since(smm.start)
@@ -587,7 +588,7 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 		bindAddr = h.natLookup(pid, src, target)
 	}
 	if !bindAddr.IsValid() && canportfwd { // port forwarding overriden by eim
-		bindAddr = makeAnyAddrPort(src)
+		bindAddr = makeAnyAddrPort(src, target)
 	}
 
 	var pc protect.Conn
