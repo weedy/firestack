@@ -143,6 +143,26 @@ func hasLocalIPAnswer(ans *dns.Msg) bool {
 	return false
 }
 
+// isLocalhost reports whether qn is localhost or a subdomain of localhost.
+func isLocalhost(qn string) bool {
+	qn = strings.TrimSuffix(strings.ToLower(qn), ".")
+	return qn == protect.Localhost || strings.HasSuffix(qn, "."+protect.Localhost)
+}
+
+func (t *dnsgateway) isLocalOrUndelegated(qn string) bool {
+	return isLocalhost(qn) || t.isUndelegated(qn)
+}
+
+// isUpstreamSinkholed reports whether an upstream answer is sinkholed via
+// unspecified addresses (0.0.0.0/::) or loopback addresses (127.0.0.0/8, ::1)
+// for non-local/non-undelegated queries.
+func isUpstreamSinkholed(msg *dns.Msg, local bool) bool {
+	if xdns.AQuadAUnspecified(msg) {
+		return true
+	}
+	return !local && xdns.AQuadALoopback(msg)
+}
+
 // IsAlgIP reports whether ip falls within an ALG-synthesized prefix.
 // The IPv6 ALG prefix (64:ff9b:1:da19:100::/80) is matched unconditionally;
 // the IPv4 CGNAT prefix (100.64.0.0/10) is matched only when includeV4 is true
@@ -1399,8 +1419,8 @@ func (t *dnsgateway) querySecondary(t2 Transport, uid, fid, network string, msg 
 			result.smm.Blocklists = blocklistnames
 			result.smm.BlockedTarget = blockedtarget
 		}
-		if xdns.AQuadAUnspecified(r) {
-			// A/AAAA must be 0.0.0.0/::, set UpstreamBlocks to true
+		if isUpstreamSinkholed(r, t.isLocalOrUndelegated(qname(msg))) {
+			// A/AAAA must be 0.0.0.0/:: (or loopback for non-local queries), set UpstreamBlocks to true
 			result.smm.UpstreamBlocks = true
 			// discard all other answers
 			result.ips = append(result.ips, anyaddr4, anyaddr6)
@@ -1527,8 +1547,13 @@ func (t *dnsgateway) q(t1, t2 Transport, preset []netip.Addr, origin, network, s
 	smm.QName = qname
 	smm.QType = qtyp
 
+	// skip dns64 synthesis for RFC 7050 ipv4only.arpa discovery queries
+	isRfc7050 := strings.EqualFold(strings.TrimSuffix(qname, "."), strings.TrimSuffix(Rfc7050WKN, "."))
 	// if usefixed is true, then d64 is no-op, as preset fixed ip does have ipv6
-	ans64 := t.dns64.D64(network, t1.ID(), oguid, ansin) // ans64 may be nil if no D64 or error
+	var ans64 *dns.Msg
+	if !isRfc7050 {
+		ans64 = t.dns64.D64(network, t1.ID(), oguid, ansin) // ans64 may be nil if no D64 or error
+	}
 	if ans64 != nil {
 		if log.Debug {
 			log.D4(smm.FID, "alg: %s<>%s:%s[%s] (fid: %s) %d dns64; dnssec? %t; s/ans(%d)/ans64(%d)",
@@ -1552,7 +1577,7 @@ func (t *dnsgateway) q(t1, t2 Transport, preset []netip.Addr, origin, network, s
 	// for t1, ansin's already evaluated for ans0000 in querySecondary
 	// (secans.pri is set to true). ansin may be from t2 (if t2 != nil),
 	// ans64, which is a modified ansin, depending on settings.PtMode
-	ans0000 := xdns.AQuadAUnspecified(ansin) // ansin is not nil; ans64 may be nil
+	ans0000 := isUpstreamSinkholed(ansin, t.isLocalOrUndelegated(qname)) // ansin is not nil; ans64 may be nil
 
 	if ans0000 {
 		smm.BlockedTarget = qname
