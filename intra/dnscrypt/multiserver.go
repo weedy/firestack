@@ -103,15 +103,22 @@ func udpExchange(pid string, serverInfo *server, relayAddrs *[]net.UDPAddr, shar
 		}
 	}
 
-	pc, err := serverInfo.dialudp(pid, &upstreamAddr)
+	pc, dialerHdl, err := serverInfo.dialudp(pid, &upstreamAddr)
 	pcnil := pc == nil || core.IsNil(pc)
 	if err != nil || pcnil { // nilaway: tx.socks5 returns nil conn even if err == nil
 		err = core.OneErr(err, errNoConn)
 		log.E("dnscrypt: udp: dialing %s; hasConn? %s(%t); err: %v", serverInfo, pid, pcnil, err)
 		return
 	}
-
-	defer clos(pc)
+	if !serverInfo.trackConn(pc, pid, dialerHdl) {
+		clos(pc)
+		err = errConnClosed
+		return
+	}
+	defer func() {
+		serverInfo.untrackConn(pc)
+		clos(pc)
+	}()
 	if err = pc.SetDeadline(time.Now().Add(timeout8s)); err != nil {
 		return
 	}
@@ -126,6 +133,10 @@ func udpExchange(pid string, serverInfo *server, relayAddrs *[]net.UDPAddr, shar
 		core.Recycle(bptr)
 	}()
 	for tries := maxudptries; tries > 0; tries-- {
+		if serverInfo.closed() || serverInfo.isDialerStale(pid, dialerHdl) {
+			err = core.OneErr(err, errConnClosed)
+			return
+		}
 		if _, err = pc.Write(encryptedQuery); err != nil {
 			log.E("dnscrypt: udp: [%s] write err; [%v]", serverInfo.Name, err)
 			return
@@ -134,6 +145,11 @@ func udpExchange(pid string, serverInfo *server, relayAddrs *[]net.UDPAddr, shar
 		length, err = pc.Read(encryptedResponse)
 		if err == nil {
 			encryptedResponse = encryptedResponse[:length]
+			break
+		}
+		// Do not retry on a socket torn down by Refresh/Stop or a dialer switch.
+		if serverInfo.closed() || errors.Is(err, net.ErrClosed) || serverInfo.isDialerStale(pid, dialerHdl) {
+			log.D("dnscrypt: udp: [%s] read aborted (conn closed/stale); [%v]", serverInfo.Name, err)
 			break
 		}
 		log.D("dnscrypt: udp: [%s] read err; retry [%v]", serverInfo.Name, err)
@@ -158,16 +174,28 @@ func tcpExchange(pid string, serverInfo *server, relayAddrs *[]net.TCPAddr, shar
 		}
 	}
 
-	pc, err := serverInfo.dialtcp(pid, &upstreamAddr)
+	pc, dialerHdl, err := serverInfo.dialtcp(pid, &upstreamAddr)
 	pcnil := pc == nil || core.IsNil(pc)
 	if err != nil || pcnil { // nilaway: tx.socks5 returns nil conn even if err == nil
 		err = core.OneErr(err, errNoConn)
 		log.E("dnscrypt: tcp: dialing %s; hasConn? %s(%t); err: %v", serverInfo, pid, pcnil, err)
 		return
 	}
-	defer clos(pc)
+	if !serverInfo.trackConn(pc, pid, dialerHdl) {
+		clos(pc)
+		err = errConnClosed
+		return
+	}
+	defer func() {
+		serverInfo.untrackConn(pc)
+		clos(pc)
+	}()
 	if err = pc.SetDeadline(time.Now().Add(timeout8s)); err != nil {
 		log.E("dnscrypt: tcp: err deadline: %v", err)
+		return
+	}
+	if serverInfo.closed() || serverInfo.isDialerStale(pid, dialerHdl) {
+		err = errConnClosed
 		return
 	}
 	if userelay {
@@ -261,14 +289,24 @@ func query(pid string, packet *dns.Msg, serverInfo *server, useudp bool) (ans *d
 		if useudp {
 			response, relay, err = udpExchange(pid, serverInfo, udprelays, sharedKey, encryptedQuery, clientNonce)
 		}
-		tcpfallback := useudp && err != nil
+		if errors.Is(err, errServerPaused) {
+			log.D("dnscrypt: proxy paused for %s; skipping tcp fallback", serverInfo)
+			qerr = dnsx.NewPausedQueryError()
+			return // nil ans
+		}
+		noFallback := errors.Is(err, errServerStopped) || errors.Is(err, errConnClosed) || serverInfo.closed()
+		tcpfallback := useudp && err != nil && !noFallback
 		if tcpfallback {
 			log.D("dnscrypt: udp failed, trying tcp; relay? %t", usetcprelay)
 		}
 		// if udp errored out, try over tcp; or use tcp if udp is disabled
-		if tcpfallback || !useudp {
+		if (tcpfallback || !useudp) && !noFallback {
 			useudp = false // switched to tcp
 			response, relay, err = tcpExchange(pid, serverInfo, tcprelays, sharedKey, encryptedQuery, clientNonce)
+		}
+		if errors.Is(err, errServerPaused) {
+			qerr = dnsx.NewPausedQueryError()
+			return // nil ans
 		}
 
 		if err != nil {
@@ -326,13 +364,21 @@ func resolve(network string, data *dns.Msg, si *server, smm *x.DNSSummary) (ans 
 	if si != nil {
 		if r := si.relay; len(r) > 0 {
 			pid = si.chooseProxy(fid, r)
+			if pid == dnsx.NetNoProxy && si.allProxiesPaused([]string{r}) {
+				qerr = dnsx.NewPausedQueryError()
+			}
 		} else {
 			pid = si.chooseProxy(fid, pids...)
+			if pid == dnsx.NetNoProxy && si.allProxiesPaused(pids) {
+				qerr = dnsx.NewPausedQueryError()
+			}
 		}
 	}
 
 	// ans, si may be nil
-	ans, anonrelayaddr, qerr = query(pid, data, si, useudp)
+	if qerr == nil {
+		ans, anonrelayaddr, qerr = query(pid, data, si, useudp)
+	}
 
 	after := time.Now()
 
@@ -377,10 +423,25 @@ func resolve(network string, data *dns.Msg, si *server, smm *x.DNSSummary) (ans 
 
 // LiveTransports returns csv of dnscrypt server-names currently in-use
 func (proxy *DcMulti) LiveTransports() string {
-	if len(proxy.liveServers) <= 0 {
+	proxy.RLock()
+	live := proxy.liveServers
+	proxy.RUnlock()
+	if len(live) <= 0 {
 		return ""
 	}
-	return strings.Join(proxy.liveServers[:], ",")
+	return strings.Join(live[:], ",")
+}
+
+// closeAllConns tears down all active in-flight UDP/TCP sockets across servers.
+func (proxy *DcMulti) closeAllConns() {
+	if proxy == nil || proxy.serversInfo == nil {
+		return
+	}
+	for _, s := range proxy.serversInfo.getAll() {
+		if s != nil {
+			s.closeConns()
+		}
+	}
 }
 
 func (proxy *DcMulti) refreshOne(uid string) (*server, error) {
@@ -402,8 +463,12 @@ func (proxy *DcMulti) refreshOne(uid string) (*server, error) {
 	return s, nil
 }
 
-// Refresh re-registers servers
+// Refresh re-registers servers and closes stale in-flight connections.
 func (proxy *DcMulti) Refresh() (string, error) {
+	// Close any in-flight UDP/TCP sockets bound to the previous network (e.g.
+	// stale cellular CLAT IP) immediately, even before cert refresh finishes.
+	proxy.closeAllConns()
+
 	var servers []*registeredserver
 	proxy.RLock()
 	for _, s := range proxy.registeredServers {
@@ -415,11 +480,14 @@ func (proxy *DcMulti) Refresh() (string, error) {
 	for _, registeredServer := range servers {
 		proxy.serversInfo.registerServer(registeredServer.name, registeredServer.stamp)
 	}
-	var err error
-	proxy.liveServers, err = proxy.serversInfo.refresh(proxy)
-	if len(proxy.liveServers) > 0 {
+	live, err := proxy.serversInfo.refresh(proxy)
+	proxy.Lock()
+	proxy.liveServers = live
+	if len(live) > 0 {
 		proxy.certIgnoreTimestamp = false
-	} else if err != nil {
+	}
+	proxy.Unlock()
+	if len(live) <= 0 && err != nil {
 		// ignore error if live-servers are around
 		return "", err
 	}
@@ -472,14 +540,21 @@ func (proxy *DcMulti) start() error {
 				return
 			}
 
-			proxy.liveServers, _ = proxy.serversInfo.refresh(proxy)
-			if someAlive := len(proxy.liveServers) > 0; someAlive {
+			live, _ := proxy.serversInfo.refresh(proxy)
+			proxy.Lock()
+			proxy.liveServers = live
+			someAlive := len(live) > 0
+			if someAlive {
+				proxy.certIgnoreTimestamp = false
+			} else {
+				proxy.certIgnoreTimestamp = true
+			}
+			proxy.Unlock()
+			if someAlive {
 				log.I("dnscrypt: some servers alive; retry #%d; next check after %v",
 					i, certRefreshDelayAfterFailure)
-				proxy.certIgnoreTimestamp = false
 				return
 			}
-			proxy.certIgnoreTimestamp = true
 			backoff := time.Duration(i) * time.Second
 			wait := certRefreshDelayAfterFailure * backoff
 			log.W("dnscrypt: all servers dead; retry #%d in %v", i, wait)
@@ -501,7 +576,10 @@ func (proxy *DcMulti) start() error {
 func (proxy *DcMulti) Stop() error {
 	// TODO: on END do not add, remove, or serve queries.
 	proxy.lastStatus.Store(dnsx.DEnd)
-	proxy.sigterm()
+	if proxy.sigterm != nil {
+		proxy.sigterm()
+	}
+	proxy.closeAllConns()
 	return nil
 }
 
